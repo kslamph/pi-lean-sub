@@ -373,6 +373,122 @@ export class SubagentDock implements Component {
 	}
 }
 
+export function filterPickerItems(items: readonly string[], query: string): string[] {
+	const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return [...items];
+	return items.filter((item) => {
+		const lower = item.toLowerCase();
+		return tokens.every((tok) => lower.includes(tok));
+	});
+}
+
+export function resolveCandidateModels(ctx: Pick<ExtensionContext, "modelRegistry" | "scopedModels">): string[] {
+	const scoped = (ctx.scopedModels ?? [])
+		.map((s) => s.model)
+		.filter((m) => m && "maxTokens" in m);
+	const available =
+		scoped.length > 0
+			? scoped
+			: (ctx.modelRegistry.getAvailable?.() ?? []).filter((m) => "maxTokens" in m);
+	const source = available.length > 0 ? available : ctx.modelRegistry.getAll().filter((m) => "maxTokens" in m);
+	return [...new Set(source.map((m) => `${m.provider}/${m.id}`))].sort();
+}
+
+class SearchablePicker implements Component {
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly title: string;
+	private readonly items: readonly string[];
+	private readonly done: (value: string | undefined) => void;
+	private query = "";
+	private selectedIdx = 0;
+
+	constructor(
+		tui: TUI,
+		theme: Theme,
+		title: string,
+		items: readonly string[],
+		done: (value: string | undefined) => void,
+	) {
+		this.tui = tui;
+		this.theme = theme;
+		this.title = title;
+		this.items = items;
+		this.done = done;
+	}
+
+	invalidate(): void {}
+
+	handleInput(data: string): void {
+		if (matchesKey(data, "escape")) {
+			this.done(undefined);
+			return;
+		}
+		const filtered = filterPickerItems(this.items, this.query);
+		if (matchesKey(data, "enter")) {
+			this.done(filtered[this.selectedIdx]);
+			return;
+		}
+		if (matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+			if (filtered.length > 0) this.selectedIdx = (this.selectedIdx - 1 + filtered.length) % filtered.length;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+			if (filtered.length > 0) this.selectedIdx = (this.selectedIdx + 1) % filtered.length;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "backspace")) {
+			this.query = this.query.slice(0, -1);
+			this.selectedIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.query = "";
+			this.selectedIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
+		// Printable ASCII/UTF-8 text input
+		if (data.length > 0 && !data.startsWith("\x1b") && data.charCodeAt(0) >= 32) {
+			this.query += data.replace(/[\r\n]/g, "");
+			this.selectedIdx = 0;
+			this.tui.requestRender();
+		}
+	}
+
+	render(width: number): string[] {
+		const innerW = Math.max(20, width - 4);
+		const top = border(`╭${"─".repeat(width - 2)}╮`);
+		const bot = border(`╰${"─".repeat(width - 2)}╯`);
+		const boxLine = (text: string) => `${border("│")} ${padRight(truncateToWidth(text, innerW), innerW)} ${border("│")}`;
+
+		const filtered = filterPickerItems(this.items, this.query);
+		this.selectedIdx = filtered.length > 0 ? Math.max(0, Math.min(this.selectedIdx, filtered.length - 1)) : 0;
+
+		const header = `${this.theme.fg("accent", this.title)}  ${this.theme.fg("dim", `(${filtered.length}/${this.items.length})`)}`;
+		const searchLine = `${this.theme.fg("dim", "Search: ")}${this.query}${this.theme.fg("accent", "▏")}`;
+
+		const maxRows = 12;
+		const start = Math.max(0, Math.min(this.selectedIdx - Math.floor(maxRows / 2), Math.max(0, filtered.length - maxRows)));
+		const visible = filtered.slice(start, start + maxRows);
+
+		const body =
+			visible.length === 0
+				? [this.theme.fg("dim", "No matching models.")]
+				: visible.map((item, i) => {
+						const absIdx = start + i;
+						const prefix = absIdx === this.selectedIdx ? this.theme.fg("accent", "▸ ") : "  ";
+						return `${prefix}${absIdx === this.selectedIdx ? this.theme.fg("accent", item) : item}`;
+					});
+
+		const footer = this.theme.fg("dim", "Type to filter · ↑↓ move · Enter select · Ctrl+U clear · Esc cancel");
+		return [top, boxLine(header), boxLine(searchLine), boxLine(this.theme.fg("dim", "─".repeat(innerW))), ...body.map(boxLine), boxLine(footer), bot];
+	}
+}
+
 /** Interactive TUI to configure per-agent model, thinking level, and enabled state in settings.json. */
 export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAgentDir()): Promise<void> {
 	if (!ctx.hasUI) {
@@ -405,15 +521,21 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 		if (!action || action === "Back") continue;
 
 		if (action.startsWith("Set model")) {
-			const models = ctx.modelRegistry
-				.getAll()
-				.filter((m) => "maxTokens" in m)
-				.map((m) => `${m.provider}/${m.id}`)
-				.sort();
-			const choice = await ctx.ui.select(`Select model for "${agent.name}"`, [
-				"(inherit parent model)",
-				...models,
-			]);
+			const models = resolveCandidateModels(ctx);
+			const items = ["(inherit parent model)", ...models];
+			const choice = await ctx.ui.custom<string | undefined>(
+				(tui, theme, _kb, done) => new SearchablePicker(tui, theme, `Select model for "${agent.name}"`, items, done),
+				{
+					overlay: true,
+					overlayOptions: {
+						anchor: "bottom-center",
+						width: "80%",
+						minWidth: 56,
+						maxHeight: "65%",
+						margin: { bottom: 1, left: 1, right: 1 },
+					},
+				},
+			);
 			if (!choice) continue;
 			saveAgentOverride(agent.name, { model: choice === "(inherit parent model)" ? undefined : choice }, agentDir);
 			ctx.ui.notify(`Updated ${agent.name} model → ${choice}`, "info");

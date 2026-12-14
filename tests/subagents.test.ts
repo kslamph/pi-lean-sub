@@ -15,7 +15,7 @@ import {
 	SubagentManageParams,
 	SubagentParams,
 } from "../src/schemas.ts";
-import { renderProgressTreeLines } from "../src/tui.ts";
+import { filterPickerItems, renderProgressTreeLines, resolveCandidateModels } from "../src/tui.ts";
 import type { RunRecord } from "../src/types.ts";
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "../src/worktree.ts";
 
@@ -344,5 +344,24 @@ describe("TUI progress tree & settings override persistence", () => {
 		assert.equal(afterReset.defaultProvider, "cpa");
 
 		fs.rmSync(tmp, { recursive: true, force: true });
+	});
+
+	it("uses available/scoped models instead of full catalog and supports multi-token search", () => {
+		const fakeCtx = {
+			scopedModels: [],
+			modelRegistry: {
+				getAvailable: () => [
+					{ provider: "cpa", id: "deepseek-v4.1-flash-free", maxTokens: 8192 },
+					{ provider: "cpa", id: "glm-5.4", maxTokens: 8192 },
+					{ provider: "cpa", id: "claude-opus-5-5", maxTokens: 8192 },
+				],
+				getAll: () => Array.from({ length: 100 }, (_, i) => ({ provider: "other", id: `m-${i}`, maxTokens: 4096 })),
+			},
+		};
+		const models = resolveCandidateModels(fakeCtx as never);
+		assert.deepEqual(models, ["cpa/claude-opus-5-5", "cpa/deepseek-v4.1-flash-free", "cpa/glm-5.4"]);
+
+		assert.deepEqual(filterPickerItems(models, "cpa glm"), ["cpa/glm-5.4"]);
+		assert.deepEqual(filterPickerItems(models, "opus"), ["cpa/claude-opus-5-5"]);
 	});
 });

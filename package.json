@@ -1,6 +1,6 @@
 {
 	"name": "pi-lean-sub",
-	"version": "0.2.1",
+	"version": "0.2.2",
 	"description": "Lean, zero-dependency subagent orchestration for Pi: two tools, in-process sessions, parallel fan-out, resume/steer/reply, git worktree isolation, bounded prompt footprint",
 	"author": "kslamph",
 	"repository": {
