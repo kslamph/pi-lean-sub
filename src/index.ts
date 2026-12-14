@@ -312,12 +312,44 @@ export function registerLeanSubagents(
 	});
 
 	pi.registerCommand("subagents", {
-		description: "Open interactive subagent progress tree & log inspector (/subagents [models|stop <id>|stop-all])",
+		description: "Open interactive subagent progress tree & log inspector (/subagents [models|list|stop <id>|stop-all])",
+		getArgumentCompletions(prefix) {
+			const trimmed = prefix.trimStart();
+			if (trimmed.startsWith("stop ")) {
+				const idPrefix = trimmed.slice(5).trim().toLowerCase();
+				const active = manager
+					.listRuns()
+					.filter((r) => (r.status === "running" || r.status === "waiting_reply") && r.id.toLowerCase().startsWith(idPrefix));
+				return active.map((r) => ({
+					value: `stop ${r.id}`,
+					label: r.id,
+					description: `${r.agent} (${r.label}, ${r.status})`,
+				}));
+			}
+			const subcommands = [
+				{ value: "models", label: "models", description: "Configure per-agent model, thinking, and enabled state" },
+				{ value: "list", label: "list", description: "Print available agents and recent runs" },
+				{ value: "stop ", label: "stop <id>", description: "Stop one active subagent by ID" },
+				{ value: "stop-all", label: "stop-all", description: "Stop all active subagents" },
+			];
+			const lower = trimmed.toLowerCase();
+			return subcommands.filter((c) => c.value.startsWith(lower) || c.label.startsWith(lower));
+		},
 		async handler(args, ctx) {
 			lastCtx = ctx;
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			if (parts[0] === "models") {
 				await openModelConfigTui(ctx, options?.agentDir);
+				return;
+			}
+			if (parts[0] === "list") {
+				const agents = manager.listAgents(ctx.cwd || process.cwd());
+				const runs = manager.listRuns();
+				const summary = [
+					`Agents (${agents.length}): ${agents.map((a) => a.name).join(", ")}`,
+					runs.length > 0 ? `Runs (${runs.length}):\n${runs.slice(0, 10).map(formatRunLine).join("\n")}` : "Runs: none",
+				].join("\n");
+				ctx.ui.notify(summary, "info");
 				return;
 			}
 			if (parts[0] === "stop-all") {

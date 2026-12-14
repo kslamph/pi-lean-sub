@@ -6,18 +6,17 @@ Lean, zero-runtime-dependency subagent orchestration for [Pi](https://pi.dev). D
 - **0 chars** injected in `before_agent_start`, **0 bundled skills/prompts**, **0 runtime dependencies**.
 - **In-process child sessions** via Pi's `createAgentSession` — inherits parent registered providers (e.g. `cpa`), instant startup (`noExtensions: true` for builtin-only agents), native `steer`, and persisted JSONL sessions for `resume`.
 - **Child-only `contact_supervisor`**: registered only inside child sessions (0 chars in parent); blocking `need_decision` wakes the parent and accepts answers via `subagent_manage({ action: "reply", id, message })`.
-- **Parallel fan-out & git worktrees**: `tasks: [...]` with bounded concurrency (default 4) and lean `worktree: true` isolation with `cleanup`.
+- **Parallel fan-out & git worktrees**: `tasks: [...]` with bounded concurrency (default 4), `groupId`-aware `wait`, and lean `worktree: true` isolation with `cleanup`.
+- **Zero-token TUI**: live collapsible progress tree (`Alt+T`), interactive detail/log inspector (`Alt+S` / `/subagents` with tab autocomplete), and per-agent model configurator (`/subagents-models`) — all 0 prompt tokens.
 - **Config compatible**: reads `~/.pi/agent/agents/*.md`, `<project>/.pi/agents/*.md`, and `subagents.agentOverrides` from `~/.pi/agent/settings.json`.
 
 ## Install
 
 ```bash
-pi install /home/kslam/piext/pi-lean-subagents
-# or once published:
 pi install npm:pi-lean-sub
 ```
 
-Remove `npm:pi-subagents` from `~/.pi/agent/settings.json` first, since both register `subagent`.
+Or add `"npm:pi-lean-sub"` to `packages` in `~/.pi/agent/settings.json` (remove `npm:pi-subagents` first, since both register `subagent`).
 
 ## Tools
 
@@ -38,7 +37,7 @@ Remove `npm:pi-subagents` from `~/.pi/agent/settings.json` first, since both reg
 | `status` | Shows status, output, worktree summary, or pending question for one run (`id`) or all runs. |
 | `steer` | Sends mid-run guidance to a running child (`id`, `message`). |
 | `reply` | Answers a child's pending `contact_supervisor` question (`id`, `message`). |
-| `wait` | Blocks until `id` (or all active runs) finish or need a reply (`timeoutMs`, default 300s). |
+| `wait` | Blocks until `id` (a run ID or parallel `groupId`, or all active runs if omitted) finishes or needs a reply (`timeoutMs`, default 300s). |
 | `stop` | Aborts one run (`id`) or all active runs. |
 | `logs` | Reads bounded tail of `.pi/subagents/<id>.log` (`maxBytes`, default 16 KiB, max 50 KiB). |
 | `cleanup` | Removes a finished run's git worktree (`message: "delete-branch"` also deletes the branch). |
@@ -49,7 +48,7 @@ Remove `npm:pi-subagents` from `~/.pi/agent/settings.json` first, since both reg
 
 ## Commands & Shortcuts (0 prompt tokens)
 
-- **`Alt+S`** or **`/subagents`** — opens the interactive subagent progress tree & live-tailing execution detail overlay (`↑`/`↓` navigate, `Space` fold/expand parallel group, `Enter` inspect live tool/log stream, `x` stop, `m` model config, `Esc`/`q` close). Also supports `/subagents models`, `/subagents stop <id>`, and `/subagents stop-all`.
+- **`Alt+S`** or **`/subagents`** — opens the interactive subagent progress tree & live-tailing execution detail overlay (`↑`/`↓` navigate, `Space` fold/expand parallel group, `Enter` inspect live tool/log stream, `x` stop, `m` model config, `Esc`/`q` close). Supports tab-autocompleted subcommands: `/subagents models`, `/subagents list`, `/subagents stop <id>` (autocompletes active run IDs), and `/subagents stop-all`.
 - **`Alt+T`** — folds/expands the live progress tree widget below the editor (auto-hides when idle).
 - **`/subagents-models`** — interactive TUI to set per-agent `model`, `thinking`, or `enabled/disabled` and persist to `~/.pi/agent/settings.json` (`subagents.agentOverrides`).
 - **Footer status** shows active running / needs-reply counts + `Alt+S` while active and clears when idle.
@@ -64,7 +63,7 @@ Measured by `npm test` (description + JSON schema + `promptSnippet`):
 | Bundled skills in `<skills>` | 2 skills, 448 chars (+9,181 if read) | **0** |
 | `before_agent_start` injection | `advertised_subagents` + `active_subagents` | **0** |
 | Runtime dependencies | 5 (`acorn`, `jiti`, `undici`, `yaml`, `@js-temporal/polyfill`) | **0** |
-| Codebase size | 349 JS files / 4.1 MB bundle | **7 TS files** |
+| Codebase size | 349 JS files / 4.1 MB bundle | **8 TS files** |
 
 ## Development
 

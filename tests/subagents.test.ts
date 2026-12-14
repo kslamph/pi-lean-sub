@@ -247,23 +247,30 @@ describe("git worktree isolation", () => {
 });
 
 describe("extension registration", () => {
-	it("registers 2 tools, 2 commands, 2 shortcuts, and zero before_agent_start hooks", () => {
+	it("registers 2 tools, 2 commands (with /subagents autocomplete), 2 shortcuts, and zero before_agent_start hooks", () => {
 		const tools: string[] = [];
-		const commands: string[] = [];
+		const commands: Record<string, { getArgumentCompletions?: (prefix: string) => unknown[] | null }> = {};
 		const shortcuts: string[] = [];
 		const events: string[] = [];
 		const fakePi = {
 			registerTool: (t: { name: string }) => tools.push(t.name),
-			registerCommand: (n: string) => commands.push(n),
+			registerCommand: (n: string, def: { getArgumentCompletions?: (prefix: string) => unknown[] | null }) => {
+				commands[n] = def;
+			},
 			registerShortcut: (k: string) => shortcuts.push(k),
 			on: (ev: string) => events.push(ev),
 			sendMessage: () => {},
 		};
 		registerLeanSubagents(fakePi as never);
 		assert.deepEqual(tools, ["subagent", "subagent_manage"]);
-		assert.deepEqual(commands, ["subagents", "subagents-models"]);
+		assert.deepEqual(Object.keys(commands), ["subagents", "subagents-models"]);
 		assert.deepEqual(shortcuts, ["alt+s", "alt+t"]);
 		assert.ok(!events.includes("before_agent_start"), "no before_agent_start prompt injection");
+
+		const completions = commands.subagents?.getArgumentCompletions?.("") as Array<{ value: string }>;
+		assert.ok(Array.isArray(completions) && completions.some((c) => c.value === "models"));
+		const filtered = commands.subagents?.getArgumentCompletions?.("mo") as Array<{ value: string }>;
+		assert.deepEqual(filtered.map((c) => c.value), ["models"]);
 	});
 });
 
