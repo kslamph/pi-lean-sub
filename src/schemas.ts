@@ -1,0 +1,43 @@
+import { Type } from "typebox";
+
+const ParallelTaskSchema = Type.Object(
+	{
+		agent: Type.String(),
+		task: Type.String(),
+		model: Type.Optional(Type.String()),
+		cwd: Type.Optional(Type.String()),
+		worktree: Type.Optional(Type.Boolean()),
+		label: Type.Optional(Type.String()),
+	},
+	{ additionalProperties: false },
+);
+
+export const SubagentParams = Type.Object({
+	agent: Type.Optional(Type.String({ description: "Agent name (worker, reviewer, scout, oracle, ...)." })),
+	task: Type.Optional(Type.String({ description: "Task or resume message." })),
+	tasks: Type.Optional(Type.Array(ParallelTaskSchema, { minItems: 1, description: "Parallel tasks." })),
+	resume: Type.Optional(Type.String({ description: "Run ID to resume." })),
+	model: Type.Optional(Type.String({ description: "provider/id[:thinking]." })),
+	cwd: Type.Optional(Type.String({ description: "Working dir." })),
+	worktree: Type.Optional(Type.Boolean({ description: "Git worktree isolation." })),
+	async: Type.Optional(Type.Boolean({ description: "Background (default true)." })),
+	label: Type.Optional(Type.String({ description: "Short label." })),
+});
+
+export const SUBAGENT_DESCRIPTION =
+	"Run a subagent (single, parallel via tasks, or resume). Async runs wake you on completion.";
+export const SUBAGENT_SNIPPET = "Delegate work to child agents (single, parallel, or resume).";
+
+export const SubagentManageParams = Type.Object({
+	action: Type.String({
+		enum: ["list", "status", "steer", "reply", "wait", "stop", "logs", "cleanup"],
+	}),
+	id: Type.Optional(Type.String({ description: "Run ID/prefix." })),
+	message: Type.Optional(Type.String({ description: "Steer/reply text." })),
+	timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Wait ms." })),
+	maxBytes: Type.Optional(Type.Integer({ minimum: 256, description: "Log tail bytes." })),
+});
+
+export const SUBAGENT_MANAGE_DESCRIPTION =
+	"Control subagents: list, status, steer, reply (to child question), wait, stop, logs, or cleanup worktree.";
+export const SUBAGENT_MANAGE_SNIPPET = "List, inspect, steer, reply to, wait for, stop, or read logs of subagents.";

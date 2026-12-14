@@ -1,0 +1,263 @@
+import * as assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, it } from "node:test";
+import { discoverAgents, parseAgentMarkdown, parseModelSpec, resolveAgent } from "../src/agents.ts";
+import { registerLeanSubagents } from "../src/index.ts";
+import { readLogTail, SubagentManager, type ChildSessionFactory } from "../src/runner.ts";
+import {
+	SUBAGENT_DESCRIPTION,
+	SUBAGENT_MANAGE_DESCRIPTION,
+	SUBAGENT_MANAGE_SNIPPET,
+	SUBAGENT_SNIPPET,
+	SubagentManageParams,
+	SubagentParams,
+} from "../src/schemas.ts";
+import { cleanupWorktree, createWorktree, summarizeWorktree } from "../src/worktree.ts";
+
+function makeTempDir(prefix: string): string {
+	return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeFakeFactory(
+	behavior: (input: Parameters<ChildSessionFactory>[0], promptText: string) => Promise<string>,
+): ChildSessionFactory {
+	return async (input) => {
+		let finalText = "";
+		let aborted = false;
+		const steered: string[] = [];
+		// Touch session file so resume checks pass
+		fs.writeFileSync(input.sessionFile, JSON.stringify({ type: "session", id: input.run.id }) + "\n", { flag: "a" });
+
+		return {
+			handle: {
+				prompt: async (text) => {
+					if (aborted) throw new Error("Aborted");
+					const res = await behavior(input, text);
+					finalText = steered.length > 0 ? `${res} [steered: ${steered.join("; ")}]` : res;
+					input.onTextDelta(finalText);
+				},
+				steer: async (text) => {
+					steered.push(text);
+				},
+				abort: async () => {
+					aborted = true;
+				},
+				dispose: () => {},
+			},
+			getFinalText: () => finalText,
+		};
+	};
+}
+
+describe("prompt footprint budget", () => {
+	it("keeps total tool declaration footprint well under 1,800 chars", () => {
+		const subagentChars =
+			SUBAGENT_DESCRIPTION.length + SUBAGENT_SNIPPET.length + JSON.stringify(SubagentParams).length;
+		const manageChars =
+			SUBAGENT_MANAGE_DESCRIPTION.length + SUBAGENT_MANAGE_SNIPPET.length + JSON.stringify(SubagentManageParams).length;
+		const total = subagentChars + manageChars;
+
+		console.log(`Prompt footprint: subagent=${subagentChars}, subagent_manage=${manageChars}, total=${total} chars (~${Math.round(total / 4)} tokens)`);
+		assert.ok(total < 1800, `Expected total prompt footprint < 1800 chars, got ${total}`);
+	});
+});
+
+describe("agents discovery and overrides", () => {
+	it("parses frontmatter, applies user/project overrides, and respects settings.json agentOverrides", () => {
+		const tmp = makeTempDir("pi-lean-sub-agents-");
+		const agentDir = path.join(tmp, "agent-dir");
+		const cwd = path.join(tmp, "proj");
+		fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true });
+		fs.mkdirSync(path.join(cwd, ".pi", "agents"), { recursive: true });
+
+		fs.writeFileSync(
+			path.join(agentDir, "agents", "planner.md"),
+			[
+				"---",
+				"name: planner",
+				"description: Produce one actionable implementation plan.",
+				"model: cpa/claude-opus-5-5",
+				"thinking: high",
+				"tools: read, grep, find, ls",
+				"---",
+				"Return a single plan grounded in code.",
+			].join("\n"),
+		);
+
+		fs.writeFileSync(
+			path.join(agentDir, "settings.json"),
+			JSON.stringify({
+				subagents: {
+					agentOverrides: {
+						worker: { model: "cpa/deepseek-v4.1-flash-free", thinking: "high" },
+						oracle: { disabled: true },
+					},
+				},
+			}),
+		);
+
+		const agents = discoverAgents({ cwd, agentDir });
+		assert.ok(resolveAgent("planner", agents), "user planner agent discovered");
+		assert.equal(resolveAgent("oracle", agents), undefined, "disabled agent hidden");
+		const worker = resolveAgent("coder", agents); // alias test
+		assert.ok(worker);
+		assert.equal(worker.name, "worker");
+		assert.equal(worker.model, "cpa/deepseek-v4.1-flash-free");
+		assert.equal(worker.thinking, "high");
+
+		const parsed = parseModelSpec("cpa/glm-5.4:max");
+		assert.deepEqual(parsed, { provider: "cpa", modelId: "glm-5.4", thinking: "xhigh" });
+
+		const md = parseAgentMarkdown("---\nname: x\ntools: [read, bash]\n---\nHello", "project", "/tmp/x.md");
+		assert.deepEqual(md?.tools, ["read", "bash"]);
+
+		fs.rmSync(tmp, { recursive: true, force: true });
+	});
+});
+
+describe("SubagentManager lifecycle", () => {
+	it("runs foreground, background with wake, parallel fan-out, steer, resume, wait, logs, and contact_supervisor reply", async () => {
+		const cwd = makeTempDir("pi-lean-sub-run-");
+		const wakes: string[] = [];
+		let releaseSlow: (() => void) | undefined;
+
+		const factory = makeFakeFactory(async (input, text) => {
+			if (text === "ask-question") {
+				const res = await input.contactSupervisorTool.execute(
+					"tc-1",
+					{ reason: "need_decision", message: "Use option A or B?" },
+					new AbortController().signal,
+					undefined,
+					{} as never,
+				);
+				const replyText = (res.content[0] as { text: string }).text;
+				return `Proceeded with: ${replyText}`;
+			}
+			if (text === "slow-task") {
+				await new Promise<void>((resolve) => {
+					releaseSlow = resolve;
+				});
+				return "slow-done";
+			}
+			return `done:${input.agent.name}:${text}`;
+		});
+
+		const mgr = new SubagentManager({
+			factory,
+			agentDir: cwd, // isolated from real ~/.pi/agent
+			callbacks: {
+				onWake: (msg) => wakes.push(msg),
+			},
+		});
+
+		// 1. Foreground run
+		const fg = await mgr.launchSingle({ agent: "scout", task: "find entry", async: false }, undefined, cwd);
+		assert.equal(fg.status, "completed");
+		assert.equal(fg.output, "done:scout:find entry");
+		assert.equal(wakes.length, 0);
+
+		// 2. Resume completed run
+		const resumed = await mgr.resumeRun(fg.id, "also check tests", false, undefined, cwd);
+		assert.equal(resumed.status, "completed");
+		assert.equal(resumed.output, "done:scout:also check tests");
+		assert.match(readLogTail(resumed.logFile), /also check tests/);
+
+		// 3. Async run + contact_supervisor + reply + wait
+		const qRun = await mgr.launchSingle({ agent: "worker", task: "ask-question", async: true }, undefined, cwd);
+		// Wait briefly for child to hit contact_supervisor
+		const waitOut = await mgr.waitForRuns({ id: qRun.id, timeoutMs: 2000 });
+		assert.equal(qRun.status, "waiting_reply");
+		assert.match(waitOut, /Use option A or B\?/);
+		assert.ok(wakes.some((w) => w.includes("<subagent-question")));
+
+		mgr.replyRun(qRun.id, "Use option B");
+		await qRun.donePromise;
+		assert.equal(qRun.status, "completed");
+		assert.match(qRun.output, /Use option B/);
+		assert.ok(wakes.some((w) => w.includes("<subagent-complete")));
+
+		// 4. Steer a running async child
+		const slow = await mgr.launchSingle({ agent: "worker", task: "slow-task", async: true }, undefined, cwd);
+		await new Promise((r) => setTimeout(r, 20));
+		await mgr.steerRun(slow.id, "keep it brief");
+		releaseSlow?.();
+		await slow.donePromise;
+		assert.match(slow.output, /steered: keep it brief/);
+
+		// 5. Parallel fan-out (sync)
+		const par = await mgr.launchParallel(
+			[
+				{ agent: "scout", task: "part1" },
+				{ agent: "reviewer", task: "part2" },
+			],
+			false,
+			undefined,
+			cwd,
+		);
+		assert.equal(par.runs.length, 2);
+		assert.equal(par.runs[0]?.output, "done:scout:part1");
+		assert.equal(par.runs[1]?.output, "done:reviewer:part2");
+
+		// 6. Recursion guard
+		process.env.PI_LEAN_SUBAGENT_DEPTH = "1";
+		await assert.rejects(
+			() => mgr.launchSingle({ agent: "scout", task: "nested", async: false }, undefined, cwd),
+			/recursion limit/i,
+		);
+		delete process.env.PI_LEAN_SUBAGENT_DEPTH;
+
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+});
+
+describe("git worktree isolation", () => {
+	it("creates, summarizes, and cleans up an isolated git worktree", () => {
+		const repo = makeTempDir("pi-lean-sub-wt-");
+		const git = (args: string[]) =>
+			spawnSync("git", args, {
+				cwd: repo,
+				encoding: "utf8",
+				env: { ...process.env, GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "t@t" },
+			});
+
+		assert.equal(git(["init"]).status, 0);
+		fs.writeFileSync(path.join(repo, "hello.txt"), "v1\n");
+		assert.equal(git(["add", "hello.txt"]).status, 0);
+		assert.equal(git(["commit", "-m", "init"]).status, 0);
+
+		const wt = createWorktree(repo, "run123");
+		assert.ok(fs.existsSync(wt.path));
+		fs.writeFileSync(path.join(wt.path, "hello.txt"), "v2\n");
+
+		const summary = summarizeWorktree(wt);
+		assert.match(summary, /pi-lean-subagent\/run123/);
+		assert.match(summary, /hello\.txt/);
+
+		const cleaned = cleanupWorktree(wt, true);
+		assert.match(cleaned, /deleted branch/);
+		assert.equal(fs.existsSync(wt.path), false);
+
+		fs.rmSync(repo, { recursive: true, force: true });
+	});
+});
+
+describe("extension registration", () => {
+	it("registers exactly 2 tools, 1 command, and zero before_agent_start hooks", () => {
+		const tools: string[] = [];
+		const commands: string[] = [];
+		const events: string[] = [];
+		const fakePi = {
+			registerTool: (t: { name: string }) => tools.push(t.name),
+			registerCommand: (n: string) => commands.push(n),
+			on: (ev: string) => events.push(ev),
+			sendMessage: () => {},
+		};
+		registerLeanSubagents(fakePi as never);
+		assert.deepEqual(tools, ["subagent", "subagent_manage"]);
+		assert.deepEqual(commands, ["subagents"]);
+		assert.ok(!events.includes("before_agent_start"), "no before_agent_start prompt injection");
+	});
+});

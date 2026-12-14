@@ -1,0 +1,167 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { BUILTIN_AGENTS } from "./builtins.ts";
+import type { AgentDef, AgentOverride, AgentSource, ThinkingLevel } from "./types.ts";
+
+const VALID_THINKING = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
+
+export function getAgentDir(): string {
+	return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+}
+
+export function normalizeThinking(value: string | undefined): ThinkingLevel | undefined {
+	if (!value) return undefined;
+	const lower = value.trim().toLowerCase();
+	if (lower === "max") return "xhigh";
+	return VALID_THINKING.has(lower as ThinkingLevel) ? (lower as ThinkingLevel) : undefined;
+}
+
+export function parseModelSpec(spec: string | undefined): { provider?: string; modelId?: string; thinking?: ThinkingLevel } {
+	if (!spec || !spec.trim()) return {};
+	let raw = spec.trim();
+	let thinking: ThinkingLevel | undefined;
+	const lastColon = raw.lastIndexOf(":");
+	if (lastColon > 0) {
+		const maybeThinking = normalizeThinking(raw.slice(lastColon + 1));
+		if (maybeThinking) {
+			thinking = maybeThinking;
+			raw = raw.slice(0, lastColon);
+		}
+	}
+	const slash = raw.indexOf("/");
+	if (slash > 0) {
+		return { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1), thinking };
+	}
+	return { modelId: raw, thinking };
+}
+
+function parseList(raw: string | undefined): string[] | undefined {
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	const inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+	const items = inner
+		.split(",")
+		.map((s) => s.trim().replace(/^["']|["']$/g, ""))
+		.filter(Boolean);
+	return items.length > 0 ? items : undefined;
+}
+
+function parseBool(raw: string | undefined, fallback: boolean): boolean {
+	if (raw === undefined) return fallback;
+	const v = raw.trim().toLowerCase();
+	if (v === "true" || v === "yes") return true;
+	if (v === "false" || v === "no") return false;
+	return fallback;
+}
+
+export function parseAgentMarkdown(content: string, source: AgentSource, filePath: string): AgentDef | undefined {
+	const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+	const fmRaw = match?.[1] ?? "";
+	const body = (match?.[2] ?? content).trim();
+	const fields: Record<string, string> = {};
+
+	for (const line of fmRaw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		const colon = trimmed.indexOf(":");
+		if (colon <= 0) continue;
+		const key = trimmed.slice(0, colon).trim();
+		const val = trimmed.slice(colon + 1).trim().replace(/^["']|["']$/g, "");
+		fields[key] = val;
+	}
+
+	const fallbackName = path.basename(filePath, path.extname(filePath));
+	const name = (fields.name || fallbackName).trim();
+	if (!name) return undefined;
+
+	return {
+		name,
+		description: fields.description || `Custom ${source} agent (${name})`,
+		aliases: parseList(fields.aliases) ?? [],
+		model: fields.model || undefined,
+		thinking: normalizeThinking(fields.thinking),
+		tools: parseList(fields.tools),
+		inheritProjectContext: parseBool(fields.inheritProjectContext, true),
+		inheritSkills: parseBool(fields.inheritSkills, false),
+		disabled: parseBool(fields.disabled, false),
+		source,
+		filePath,
+		systemPrompt: body,
+	};
+}
+
+function loadDirAgents(dir: string, source: AgentSource): AgentDef[] {
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const out: AgentDef[] = [];
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+		const full = path.join(dir, entry.name);
+		try {
+			const parsed = parseAgentMarkdown(fs.readFileSync(full, "utf8"), source, full);
+			if (parsed) out.push(parsed);
+		} catch {
+			// Skip unreadable agent file
+		}
+	}
+	return out;
+}
+
+export function loadSettingsOverrides(agentDir = getAgentDir()): Record<string, AgentOverride> {
+	const settingsPath = path.join(agentDir, "settings.json");
+	try {
+		const raw = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+			subagents?: { agentOverrides?: Record<string, AgentOverride> };
+		};
+		const overrides = raw?.subagents?.agentOverrides;
+		return overrides && typeof overrides === "object" ? overrides : {};
+	} catch {
+		return {};
+	}
+}
+
+export function discoverAgents(options: { cwd: string; agentDir?: string; includeDisabled?: boolean }): AgentDef[] {
+	const agentDir = options.agentDir ?? getAgentDir();
+	const byName = new Map<string, AgentDef>();
+
+	for (const a of BUILTIN_AGENTS) {
+		byName.set(a.name, { ...a, aliases: [...a.aliases], tools: a.tools ? [...a.tools] : undefined });
+	}
+
+	const userDirs = [path.join(agentDir, "agents")];
+	for (const d of userDirs) {
+		for (const a of loadDirAgents(d, "user")) {
+			byName.set(a.name, a);
+		}
+	}
+
+	const projectDir = path.join(options.cwd, ".pi", "agents");
+	for (const a of loadDirAgents(projectDir, "project")) {
+		byName.set(a.name, a);
+	}
+
+	const overrides = loadSettingsOverrides(agentDir);
+	for (const [name, ov] of Object.entries(overrides)) {
+		const existing = byName.get(name);
+		if (!existing || !ov || typeof ov !== "object") continue;
+		if (typeof ov.model === "string" && ov.model.trim()) existing.model = ov.model.trim();
+		const thinking = normalizeThinking(ov.thinking);
+		if (thinking) existing.thinking = thinking;
+		if (typeof ov.disabled === "boolean") existing.disabled = ov.disabled;
+	}
+
+	const all = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+	return options.includeDisabled ? all : all.filter((a) => !a.disabled);
+}
+
+export function resolveAgent(name: string, agents: readonly AgentDef[]): AgentDef | undefined {
+	const target = name.trim().toLowerCase();
+	if (!target) return undefined;
+	return agents.find((a) => a.name.toLowerCase() === target || a.aliases.some((al) => al.toLowerCase() === target));
+}
