@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { discoverAgents, parseAgentMarkdown, parseModelSpec, resolveAgent } from "../src/agents.ts";
+import { discoverAgents, parseAgentMarkdown, parseModelSpec, resolveAgent, saveAgentOverride } from "../src/agents.ts";
 import { registerLeanSubagents } from "../src/index.ts";
 import { readLogTail, SubagentManager, type ChildSessionFactory } from "../src/runner.ts";
 import {
@@ -15,6 +15,8 @@ import {
 	SubagentManageParams,
 	SubagentParams,
 } from "../src/schemas.ts";
+import { renderProgressTreeLines } from "../src/tui.ts";
+import type { RunRecord } from "../src/types.ts";
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "../src/worktree.ts";
 
 function makeTempDir(prefix: string): string {
@@ -245,19 +247,95 @@ describe("git worktree isolation", () => {
 });
 
 describe("extension registration", () => {
-	it("registers exactly 2 tools, 1 command, and zero before_agent_start hooks", () => {
+	it("registers 2 tools, 2 commands, 2 shortcuts, and zero before_agent_start hooks", () => {
 		const tools: string[] = [];
 		const commands: string[] = [];
+		const shortcuts: string[] = [];
 		const events: string[] = [];
 		const fakePi = {
 			registerTool: (t: { name: string }) => tools.push(t.name),
 			registerCommand: (n: string) => commands.push(n),
+			registerShortcut: (k: string) => shortcuts.push(k),
 			on: (ev: string) => events.push(ev),
 			sendMessage: () => {},
 		};
 		registerLeanSubagents(fakePi as never);
 		assert.deepEqual(tools, ["subagent", "subagent_manage"]);
-		assert.deepEqual(commands, ["subagents"]);
+		assert.deepEqual(commands, ["subagents", "subagents-models"]);
+		assert.deepEqual(shortcuts, ["alt+s", "alt+t"]);
 		assert.ok(!events.includes("before_agent_start"), "no before_agent_start prompt injection");
+	});
+});
+
+describe("TUI progress tree & settings override persistence", () => {
+	it("renders collapsible grouped tree and hides when idle", () => {
+		const idleRun: RunRecord = {
+			id: "aaa11111",
+			agent: "scout",
+			label: "scout",
+			task: "t",
+			cwd: "/tmp",
+			status: "completed",
+			async: true,
+			startedAt: Date.now() - 5000,
+			endedAt: Date.now(),
+			logFile: "/tmp/a.log",
+			output: "ok",
+			toolCalls: 2,
+		};
+		assert.equal(renderProgressTreeLines([idleRun], false), undefined);
+
+		const active1: RunRecord = {
+			...idleRun,
+			id: "bbb22222",
+			status: "running",
+			endedAt: undefined,
+			groupId: "grp-1234",
+			currentTool: "edit src/pelicanBike.js",
+			toolCalls: 3,
+		};
+		const active2: RunRecord = {
+			...idleRun,
+			id: "ccc33333",
+			agent: "reviewer",
+			status: "waiting_reply",
+			endedAt: undefined,
+			groupId: "grp-1234",
+			pendingQuestion: {
+				reason: "need_decision",
+				question: "Throw or return NaN?",
+				askedAt: Date.now(),
+				resolve: () => {},
+				reject: () => {},
+			},
+			toolCalls: 1,
+		};
+		const expanded = renderProgressTreeLines([active1, active2], false);
+		assert.ok(expanded && expanded.length === 4);
+		assert.match(expanded[1]!, /grp-1234 \(2 parallel\)/);
+		assert.match(expanded[2]!, /edit src\/pelicanBike\.js/);
+		assert.match(expanded[3]!, /QUESTION: Throw or return NaN\?/);
+
+		const folded = renderProgressTreeLines([active1, active2], true);
+		assert.ok(folded && folded.length === 1);
+		assert.match(folded[0]!, /1 running · 1 needs reply/);
+	});
+
+	it("persists and resets agentOverrides in settings.json without clobbering other keys", () => {
+		const tmp = makeTempDir("pi-lean-sub-settings-");
+		fs.writeFileSync(path.join(tmp, "settings.json"), JSON.stringify({ theme: "dark", defaultProvider: "cpa" }));
+
+		saveAgentOverride("worker", { model: "cpa/glm-5.4", thinking: "high" }, tmp);
+		const afterSet = JSON.parse(fs.readFileSync(path.join(tmp, "settings.json"), "utf8"));
+		assert.equal(afterSet.theme, "dark");
+		assert.equal(afterSet.subagents.agentOverrides.worker.model, "cpa/glm-5.4");
+		assert.equal(afterSet.subagents.agentOverrides.worker.thinking, "high");
+
+		saveAgentOverride("worker", null, tmp);
+		const afterReset = JSON.parse(fs.readFileSync(path.join(tmp, "settings.json"), "utf8"));
+		assert.equal(afterReset.subagents.agentOverrides.worker, undefined);
+		assert.equal(afterReset.defaultProvider, "cpa");
+
+		fs.rmSync(tmp, { recursive: true, force: true });
 	});
 });

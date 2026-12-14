@@ -47,10 +47,12 @@ Remove `npm:pi-subagents` from `~/.pi/agent/settings.json` first, since both reg
 
 `scout`, `worker`, `reviewer`, `oracle`, `researcher`, `delegate` — concise prompts (~400–650 chars each). Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.
 
-## Command
+## Commands & Shortcuts (0 prompt tokens)
 
-- `/subagents` — shows available agents and runs (`/subagents stop <id>` or `/subagents stop-all`).
-- Footer status shows running / waiting-reply counts while active and clears when idle.
+- **`Alt+S`** or **`/subagents`** — opens the interactive subagent progress tree & live-tailing execution detail overlay (`↑`/`↓` navigate, `Space` fold/expand parallel group, `Enter` inspect live tool/log stream, `x` stop, `m` model config, `Esc`/`q` close). Also supports `/subagents models`, `/subagents stop <id>`, and `/subagents stop-all`.
+- **`Alt+T`** — folds/expands the live progress tree widget below the editor (auto-hides when idle).
+- **`/subagents-models`** — interactive TUI to set per-agent `model`, `thinking`, or `enabled/disabled` and persist to `~/.pi/agent/settings.json` (`subagents.agentOverrides`).
+- **Footer status** shows active running / needs-reply counts + `Alt+S` while active and clears when idle.
 
 ## Measured Prompt Footprint
 

@@ -70,6 +70,9 @@ export interface RunRecord {
 	session?: RunSessionHandle;
 	donePromise?: Promise<RunRecord>;
 	groupId?: string;
+	currentTool?: string;
+	lastActivity?: string;
+	toolCalls: number;
 }
 
 export interface SingleTaskInput {

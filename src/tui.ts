@@ -1,0 +1,437 @@
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import { discoverAgents, getAgentDir, saveAgentOverride } from "./agents.ts";
+import { readLogTail } from "./runner.ts";
+import type { RunRecord, ThinkingLevel } from "./types.ts";
+
+const DETAIL_TAIL_BYTES = 48 * 1024;
+const LIST_ROWS = 12;
+const DETAIL_ROWS = 16;
+const REFRESH_MS = 1000;
+const BORDER_COLOR = "\x1b[38;2;122;162;247m";
+const RESET = "\x1b[0m";
+
+const THINKING_CHOICES: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+
+function padRight(text: string, width: number): string {
+	return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
+}
+
+function border(text: string): string {
+	return `${BORDER_COLOR}${text}${RESET}`;
+}
+
+function formatDuration(run: RunRecord): string {
+	const secs = Math.max(0, ((run.endedAt ?? Date.now()) - run.startedAt) / 1000);
+	if (secs < 60) return `${secs.toFixed(0)}s`;
+	const m = Math.floor(secs / 60);
+	const s = Math.floor(secs % 60);
+	return `${m}m${s.toString().padStart(2, "0")}s`;
+}
+
+function statusIcon(status: RunRecord["status"]): string {
+	switch (status) {
+		case "running":
+			return "●";
+		case "waiting_reply":
+			return "?";
+		case "completed":
+			return "✓";
+		case "failed":
+			return "✗";
+		case "stopped":
+			return "■";
+	}
+}
+
+function statusBadge(theme: Theme, status: RunRecord["status"]): string {
+	switch (status) {
+		case "running":
+			return theme.fg("accent", "● running");
+		case "waiting_reply":
+			return theme.fg("warning", "? waiting");
+		case "completed":
+			return theme.fg("success", "✓ done   ");
+		case "failed":
+			return theme.fg("error", "✗ failed ");
+		case "stopped":
+			return theme.fg("warning", "■ stopped");
+	}
+}
+
+function runActivityText(run: RunRecord): string {
+	if (run.status === "waiting_reply" && run.pendingQuestion) {
+		return `QUESTION: ${run.pendingQuestion.question.replace(/\s+/g, " ").slice(0, 70)}`;
+	}
+	if (run.currentTool) return `⚙ ${run.currentTool}`;
+	if (run.lastActivity) return `last: ${run.lastActivity}`;
+	if (run.error) return `err: ${run.error.slice(0, 70)}`;
+	if (run.worktree && !run.worktree.cleaned) return `wt:${run.worktree.branch}`;
+	return run.label;
+}
+
+interface TreeGroup {
+	key: string;
+	groupId?: string;
+	runs: RunRecord[];
+}
+
+function groupRuns(runs: readonly RunRecord[]): TreeGroup[] {
+	const groups = new Map<string, TreeGroup>();
+	const order: string[] = [];
+	const sorted = [...runs].sort((a, b) => {
+		const aActive = a.status === "running" || a.status === "waiting_reply" ? 0 : 1;
+		const bActive = b.status === "running" || b.status === "waiting_reply" ? 0 : 1;
+		if (aActive !== bActive) return aActive - bActive;
+		return b.startedAt - a.startedAt;
+	});
+
+	for (const r of sorted) {
+		const key = r.groupId ?? `single:${r.id}`;
+		let g = groups.get(key);
+		if (!g) {
+			g = { key, groupId: r.groupId, runs: [] };
+			groups.set(key, g);
+			order.push(key);
+		}
+		g.runs.push(r);
+	}
+	return order.map((k) => groups.get(k)!);
+}
+
+/** Compact live progress tree shown via ctx.ui.setWidget while subagents are active. */
+export function renderProgressTreeLines(runs: readonly RunRecord[], collapsed: boolean): string[] | undefined {
+	const active = runs.filter((r) => r.status === "running" || r.status === "waiting_reply");
+	if (active.length === 0) return undefined;
+
+	const running = active.filter((r) => r.status === "running").length;
+	const waiting = active.filter((r) => r.status === "waiting_reply").length;
+	const summaryParts: string[] = [];
+	if (running > 0) summaryParts.push(`${running} running`);
+	if (waiting > 0) summaryParts.push(`${waiting} needs reply`);
+
+	const header = `${collapsed ? "▸" : "▾"} subagents (${summaryParts.join(" · ")})  [Alt+S inspect · Alt+T ${collapsed ? "expand" : "fold"}]`;
+	if (collapsed) return [header];
+
+	const lines = [header];
+	const groups = groupRuns(active);
+	for (const g of groups) {
+		if (g.groupId && g.runs.length > 1) {
+			lines.push(`  ▾ ${g.groupId} (${g.runs.length} parallel)`);
+			g.runs.forEach((r, idx) => {
+				const branch = idx === g.runs.length - 1 ? "└─" : "├─";
+				const tools = r.toolCalls > 0 ? ` · ${r.toolCalls} tools` : "";
+				lines.push(`    ${branch} ${statusIcon(r.status)} ${r.agent} [${r.id}] ${formatDuration(r)}${tools} — ${runActivityText(r)}`);
+			});
+		} else {
+			for (const r of g.runs) {
+				const tools = r.toolCalls > 0 ? ` · ${r.toolCalls} tools` : "";
+				lines.push(`  ├─ ${statusIcon(r.status)} ${r.agent} [${r.id}] ${formatDuration(r)}${tools} — ${runActivityText(r)}`);
+			}
+		}
+	}
+	return lines;
+}
+
+export interface SubagentDockOptions {
+	getRuns: () => RunRecord[];
+	stopRun: (id: string) => Promise<void>;
+	openModels: () => Promise<void>;
+}
+
+type TreeRow =
+	| { kind: "group"; groupId: string; runs: RunRecord[]; collapsed: boolean }
+	| { kind: "run"; run: RunRecord; indent: boolean; isLast: boolean };
+
+export class SubagentDock implements Component {
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly done: (result: "close" | "models") => void;
+	private readonly opts: SubagentDockOptions;
+
+	private view: "tree" | "detail" = "tree";
+	private selectedIdx = 0;
+	private detailRunId: string | undefined;
+	private collapsedGroups = new Set<string>();
+	private scrollOffset = 0;
+	private followTail = true;
+	private statusMessage = "";
+	private timer: NodeJS.Timeout | undefined;
+
+	constructor(tui: TUI, theme: Theme, done: (result: "close" | "models") => void, opts: SubagentDockOptions) {
+		this.tui = tui;
+		this.theme = theme;
+		this.done = done;
+		this.opts = opts;
+
+		this.timer = setInterval(() => {
+			this.tui.requestRender();
+		}, REFRESH_MS);
+		this.timer.unref();
+	}
+
+	dispose(): void {
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = undefined;
+		}
+	}
+
+	invalidate(): void {
+		// Stateless per render
+	}
+
+	private buildRows(): TreeRow[] {
+		const groups = groupRuns(this.opts.getRuns());
+		const rows: TreeRow[] = [];
+		for (const g of groups) {
+			if (g.groupId && g.runs.length > 1) {
+				const collapsed = this.collapsedGroups.has(g.groupId);
+				rows.push({ kind: "group", groupId: g.groupId, runs: g.runs, collapsed });
+				if (!collapsed) {
+					g.runs.forEach((run, i) => {
+						rows.push({ kind: "run", run, indent: true, isLast: i === g.runs.length - 1 });
+					});
+				}
+			} else {
+				for (const run of g.runs) {
+					rows.push({ kind: "run", run, indent: false, isLast: false });
+				}
+			}
+		}
+		return rows;
+	}
+
+	handleInput(data: string): void {
+		if (data === "q" || data === "Q") {
+			this.dispose();
+			this.done("close");
+			return;
+		}
+
+		if (this.view === "detail") {
+			if (matchesKey(data, "escape") || matchesKey(data, "left") || matchesKey(data, "backspace")) {
+				this.view = "tree";
+				this.statusMessage = "";
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "up") || data === "k") {
+				this.followTail = false;
+				this.scrollOffset = Math.max(0, this.scrollOffset - 1);
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "down") || data === "j") {
+				this.scrollOffset += 1;
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "pageUp")) {
+				this.followTail = false;
+				this.scrollOffset = Math.max(0, this.scrollOffset - DETAIL_ROWS);
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "pageDown")) {
+				this.scrollOffset += DETAIL_ROWS;
+				this.tui.requestRender();
+				return;
+			}
+			if (data === "G" || data === "g") {
+				this.followTail = true;
+				this.tui.requestRender();
+				return;
+			}
+			if ((data === "x" || data === "X") && this.detailRunId) {
+				const id = this.detailRunId;
+				void this.opts.stopRun(id).then(() => {
+					this.statusMessage = `Stopped ${id}`;
+					this.tui.requestRender();
+				});
+				return;
+			}
+			return;
+		}
+
+		// Tree view
+		const rows = this.buildRows();
+		if (matchesKey(data, "escape")) {
+			this.dispose();
+			this.done("close");
+			return;
+		}
+		if (data === "m" || data === "M") {
+			this.dispose();
+			this.done("models");
+			return;
+		}
+		if (rows.length === 0) return;
+		this.selectedIdx = Math.max(0, Math.min(this.selectedIdx, rows.length - 1));
+		const sel = rows[this.selectedIdx]!;
+
+		if (matchesKey(data, "up") || data === "k") {
+			this.selectedIdx = Math.max(0, this.selectedIdx - 1);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "down") || data === "j") {
+			this.selectedIdx = Math.min(rows.length - 1, this.selectedIdx + 1);
+			this.tui.requestRender();
+			return;
+		}
+		if (data === " " && sel.kind === "group") {
+			if (this.collapsedGroups.has(sel.groupId)) this.collapsedGroups.delete(sel.groupId);
+			else this.collapsedGroups.add(sel.groupId);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "enter") || matchesKey(data, "right")) {
+			if (sel.kind === "group") {
+				if (this.collapsedGroups.has(sel.groupId)) this.collapsedGroups.delete(sel.groupId);
+				else this.collapsedGroups.add(sel.groupId);
+			} else {
+				this.detailRunId = sel.run.id;
+				this.view = "detail";
+				this.followTail = true;
+				this.scrollOffset = 0;
+				this.statusMessage = "";
+			}
+			this.tui.requestRender();
+			return;
+		}
+		if ((data === "x" || data === "X") && sel.kind === "run") {
+			const id = sel.run.id;
+			void this.opts.stopRun(id).then(() => {
+				this.statusMessage = `Stopped ${id}`;
+				this.tui.requestRender();
+			});
+		}
+	}
+
+	render(width: number): string[] {
+		const innerW = Math.max(20, width - 4);
+		const top = border(`╭${"─".repeat(width - 2)}╮`);
+		const bot = border(`╰${"─".repeat(width - 2)}╯`);
+		const boxLine = (text: string) => `${border("│")} ${padRight(truncateToWidth(text, innerW), innerW)} ${border("│")}`;
+
+		if (this.view === "detail") {
+			const run = this.opts.getRuns().find((r) => r.id === this.detailRunId);
+			if (!run) {
+				this.view = "tree";
+				return this.render(width);
+			}
+			const title = `${this.theme.fg("accent", run.agent)} [${run.id}] ${statusBadge(this.theme, run.status)} · ${formatDuration(run)} · ${run.toolCalls} tools${run.modelSpec ? ` · ${run.modelSpec}` : ""}`;
+			const rawLog = readLogTail(run.logFile, DETAIL_TAIL_BYTES).replace(/\r/g, "");
+			const logLines = rawLog.split("\n");
+			const maxOffset = Math.max(0, logLines.length - DETAIL_ROWS);
+			if (this.followTail) this.scrollOffset = maxOffset;
+			else this.scrollOffset = Math.min(this.scrollOffset, maxOffset);
+
+			const slice = logLines.slice(this.scrollOffset, this.scrollOffset + DETAIL_ROWS);
+			while (slice.length < DETAIL_ROWS) slice.push("");
+
+			const footer = this.theme.fg(
+				"dim",
+				`${this.statusMessage ? `${this.statusMessage} · ` : ""}Esc/← back · ↑↓/PgUp/PgDn scroll · G ${this.followTail ? "tailing" : "resume tail"} · x stop · q close`,
+			);
+			return [top, boxLine(title), boxLine(this.theme.fg("dim", "─".repeat(innerW))), ...slice.map((l) => boxLine(l)), boxLine(footer), bot];
+		}
+
+		// Tree view
+		const rows = this.buildRows();
+		this.selectedIdx = rows.length > 0 ? Math.max(0, Math.min(this.selectedIdx, rows.length - 1)) : 0;
+		const title = `${this.theme.fg("accent", "Subagents")} (${this.opts.getRuns().length} runs)  ${this.theme.fg("dim", "Enter detail · Space fold · x stop · m models · Esc close")}`;
+
+		const body: string[] = [];
+		if (rows.length === 0) {
+			body.push(this.theme.fg("dim", "No subagent runs in this session yet. Press m to configure agent models."));
+		} else {
+			const start = Math.max(0, Math.min(this.selectedIdx - Math.floor(LIST_ROWS / 2), Math.max(0, rows.length - LIST_ROWS)));
+			const visible = rows.slice(start, start + LIST_ROWS);
+			visible.forEach((row, i) => {
+				const absIdx = start + i;
+				const cursor = absIdx === this.selectedIdx ? this.theme.fg("accent", "▸ ") : "  ";
+				if (row.kind === "group") {
+					const activeInGroup = row.runs.filter((r) => r.status === "running" || r.status === "waiting_reply").length;
+					const arrow = row.collapsed ? "▸" : "▾";
+					const gText = `${cursor}${arrow} ${this.theme.fg("accent", row.groupId)} (${row.runs.length} parallel${activeInGroup > 0 ? `, ${activeInGroup} active` : ""})`;
+					body.push(gText);
+				} else {
+					const r = row.run;
+					const prefix = row.indent ? (row.isLast ? "  └─ " : "  ├─ ") : "";
+					const tools = r.toolCalls > 0 ? ` ${r.toolCalls}t` : "";
+					const line = `${cursor}${prefix}${statusBadge(this.theme, r.status)} ${this.theme.fg("accent", r.agent)} [${r.id}] ${formatDuration(r)}${tools}  ${this.theme.fg("dim", runActivityText(r))}`;
+					body.push(line);
+				}
+			});
+		}
+		while (body.length < Math.min(LIST_ROWS, Math.max(4, rows.length))) body.push("");
+
+		const footer = this.statusMessage ? this.theme.fg("warning", this.statusMessage) : this.theme.fg("dim", "Tip: /subagents-models opens model config directly");
+		return [top, boxLine(title), boxLine(this.theme.fg("dim", "─".repeat(innerW))), ...body.map((l) => boxLine(l)), boxLine(footer), bot];
+	}
+}
+
+/** Interactive TUI to configure per-agent model, thinking level, and enabled state in settings.json. */
+export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAgentDir()): Promise<void> {
+	if (!ctx.hasUI) {
+		ctx.ui.notify("Model configuration TUI requires interactive UI.", "warning");
+		return;
+	}
+
+	while (true) {
+		const agents = discoverAgents({ cwd: ctx.cwd || process.cwd(), agentDir, includeDisabled: true });
+		const agentLabels = agents.map((a) => {
+			const state = a.disabled ? "[disabled]" : "[enabled] ";
+			const model = a.model ?? "(inherit parent)";
+			const thinking = a.thinking ?? "default";
+			return `${state} ${a.name}  —  ${model}  (thinking: ${thinking})`;
+		});
+		const picked = await ctx.ui.select("Configure Subagent Models (Esc to finish)", [...agentLabels, "Done"]);
+		if (!picked || picked === "Done") return;
+
+		const idx = agentLabels.indexOf(picked);
+		const agent = idx >= 0 ? agents[idx] : undefined;
+		if (!agent) return;
+
+		const action = await ctx.ui.select(`Configure "${agent.name}"`, [
+			`Set model (current: ${agent.model ?? "inherit"})`,
+			`Set thinking (current: ${agent.thinking ?? "default"})`,
+			agent.disabled ? "Enable agent" : "Disable agent",
+			"Reset overrides to default",
+			"Back",
+		]);
+		if (!action || action === "Back") continue;
+
+		if (action.startsWith("Set model")) {
+			const models = ctx.modelRegistry
+				.getAll()
+				.filter((m) => "maxTokens" in m)
+				.map((m) => `${m.provider}/${m.id}`)
+				.sort();
+			const choice = await ctx.ui.select(`Select model for "${agent.name}"`, [
+				"(inherit parent model)",
+				...models,
+			]);
+			if (!choice) continue;
+			saveAgentOverride(agent.name, { model: choice === "(inherit parent model)" ? undefined : choice }, agentDir);
+			ctx.ui.notify(`Updated ${agent.name} model → ${choice}`, "info");
+		} else if (action.startsWith("Set thinking")) {
+			const choice = await ctx.ui.select(`Select thinking level for "${agent.name}"`, [
+				"(default)",
+				...THINKING_CHOICES,
+			]);
+			if (!choice) continue;
+			saveAgentOverride(agent.name, { thinking: choice === "(default)" ? undefined : choice }, agentDir);
+			ctx.ui.notify(`Updated ${agent.name} thinking → ${choice}`, "info");
+		} else if (action === "Enable agent" || action === "Disable agent") {
+			const disabled = action === "Disable agent";
+			saveAgentOverride(agent.name, { disabled }, agentDir);
+			ctx.ui.notify(`${disabled ? "Disabled" : "Enabled"} ${agent.name}`, "info");
+		} else if (action === "Reset overrides to default") {
+			saveAgentOverride(agent.name, null, agentDir);
+			ctx.ui.notify(`Reset overrides for ${agent.name}`, "info");
+		}
+	}
+}

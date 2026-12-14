@@ -8,9 +8,11 @@ import {
 	SubagentManageParams,
 	SubagentParams,
 } from "./schemas.ts";
+import { openModelConfigTui, renderProgressTreeLines, SubagentDock } from "./tui.ts";
 import type { RunRecord } from "./types.ts";
 
 const STATUS_KEY = "pi-lean-sub";
+const WIDGET_KEY = "pi-lean-sub-tree";
 const WAKE_CUSTOM_TYPE = "pi-lean-sub-wake";
 
 function formatRunLine(r: RunRecord): string {
@@ -30,27 +32,96 @@ export function registerLeanSubagents(
 ): { manager: SubagentManager } {
 	let lastCtx: ExtensionContext | undefined;
 	let disposed = false;
+	let treeCollapsed = false;
+	let dockOpen = false;
+	let refreshTimer: NodeJS.Timeout | undefined;
 
-	const updateFooter = () => {
-		if (disposed || !lastCtx?.hasUI) return;
+	const stopRefreshTimer = () => {
+		if (refreshTimer) {
+			clearInterval(refreshTimer);
+			refreshTimer = undefined;
+		}
+	};
+
+	const updateUi = (ctx = lastCtx) => {
+		if (disposed || !ctx?.hasUI) return;
 		const runs = manager.listRuns();
 		const running = runs.filter((r) => r.status === "running").length;
 		const waiting = runs.filter((r) => r.status === "waiting_reply").length;
+
 		if (running === 0 && waiting === 0) {
-			lastCtx.ui.setStatus(STATUS_KEY, undefined);
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+			ctx.ui.setWidget(WIDGET_KEY, undefined);
+			stopRefreshTimer();
 			return;
 		}
+
 		const parts: string[] = [];
 		if (running > 0) parts.push(`${running} running`);
 		if (waiting > 0) parts.push(`${waiting} needs reply`);
-		lastCtx.ui.setStatus(STATUS_KEY, ` subagents: ${parts.join(" · ")} `);
+		parts.push(dockOpen ? "inspecting" : "Alt+S");
+		ctx.ui.setStatus(STATUS_KEY, ` subagents: ${parts.join(" · ")} `);
+		ctx.ui.setWidget(WIDGET_KEY, renderProgressTreeLines(runs, treeCollapsed), { placement: "belowEditor" });
+
+		if (!refreshTimer) {
+			refreshTimer = setInterval(() => updateUi(), 1000);
+			refreshTimer.unref();
+		}
+	};
+
+	const openInspector = async (ctx: ExtensionContext): Promise<void> => {
+		lastCtx = ctx;
+		if (!ctx.hasUI) {
+			const agents = manager.listAgents(ctx.cwd || process.cwd());
+			const runs = manager.listRuns();
+			const summary = [
+				`Agents (${agents.length}): ${agents.map((a) => a.name).join(", ")}`,
+				runs.length > 0 ? `Runs (${runs.length}):\n${runs.slice(0, 10).map(formatRunLine).join("\n")}` : "Runs: none",
+			].join("\n");
+			ctx.ui.notify(summary, "info");
+			return;
+		}
+		dockOpen = true;
+		updateUi(ctx);
+		let nextAction: "close" | "models" = "close";
+		try {
+			nextAction = await ctx.ui.custom<"close" | "models">(
+				(tui, theme, _kb, done) =>
+					new SubagentDock(tui, theme, (res) => done(res), {
+						getRuns: () => manager.listRuns(),
+						stopRun: async (id) => {
+							await manager.stopRun(id);
+							updateUi(ctx);
+						},
+						openModels: async () => {
+							await openModelConfigTui(ctx, options?.agentDir);
+						},
+					}),
+				{
+					overlay: true,
+					overlayOptions: {
+						anchor: "bottom-center",
+						width: "96%",
+						minWidth: 64,
+						maxHeight: "65%",
+						margin: { bottom: 1, left: 1, right: 1 },
+					},
+				},
+			);
+		} finally {
+			dockOpen = false;
+			updateUi(ctx);
+		}
+		if (nextAction === "models") {
+			await openModelConfigTui(ctx, options?.agentDir);
+		}
 	};
 
 	const manager = new SubagentManager({
 		factory: options?.factory,
 		agentDir: options?.agentDir,
 		callbacks: {
-			onStateChange: () => updateFooter(),
+			onStateChange: () => updateUi(),
 			onWake: (content, details) => {
 				if (disposed) return;
 				try {
@@ -241,10 +312,14 @@ export function registerLeanSubagents(
 	});
 
 	pi.registerCommand("subagents", {
-		description: "Show available subagents and runs, or stop runs (/subagents [stop <id>|stop-all])",
+		description: "Open interactive subagent progress tree & log inspector (/subagents [models|stop <id>|stop-all])",
 		async handler(args, ctx) {
 			lastCtx = ctx;
 			const parts = args.trim().split(/\s+/).filter(Boolean);
+			if (parts[0] === "models") {
+				await openModelConfigTui(ctx, options?.agentDir);
+				return;
+			}
 			if (parts[0] === "stop-all") {
 				await manager.stopAll();
 				ctx.ui.notify("Stopped all active subagents.", "info");
@@ -259,23 +334,42 @@ export function registerLeanSubagents(
 				}
 				return;
 			}
-			const agents = manager.listAgents(ctx.cwd || process.cwd());
-			const runs = manager.listRuns();
-			const summary = [
-				`Agents (${agents.length}): ${agents.map((a) => a.name).join(", ")}`,
-				runs.length > 0 ? `Runs (${runs.length}):\n${runs.slice(0, 10).map(formatRunLine).join("\n")}` : "Runs: none",
-			].join("\n");
-			ctx.ui.notify(summary, "info");
+			await openInspector(ctx);
+		},
+	});
+
+	pi.registerCommand("subagents-models", {
+		description: "Configure per-agent model, thinking level, and enabled state in settings.json",
+		async handler(_args, ctx) {
+			lastCtx = ctx;
+			await openModelConfigTui(ctx, options?.agentDir);
+		},
+	});
+
+	pi.registerShortcut("alt+s", {
+		description: "Open subagent progress tree & detail inspector",
+		async handler(ctx) {
+			await openInspector(ctx);
+		},
+	});
+
+	pi.registerShortcut("alt+t", {
+		description: "Collapse/expand live subagent progress tree",
+		handler(ctx) {
+			lastCtx = ctx;
+			treeCollapsed = !treeCollapsed;
+			updateUi(ctx);
 		},
 	});
 
 	pi.on("session_start", (_ev, ctx) => {
 		lastCtx = ctx;
-		updateFooter();
+		updateUi(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
 		disposed = true;
+		stopRefreshTimer();
 		await manager.stopAll();
 	});
 

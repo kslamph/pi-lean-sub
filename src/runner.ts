@@ -28,6 +28,7 @@ export interface ChildSessionFactoryInput {
 	parentCtx?: ExtensionContext;
 	contactSupervisorTool: ToolDefinition;
 	onTextDelta: (text: string) => void;
+	onToolEvent?: (ev: { type: "start" | "end"; toolName: string; detail?: string }) => void;
 }
 
 export type ChildSessionFactory = (input: ChildSessionFactoryInput) => Promise<{
@@ -126,7 +127,7 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 	handle: RunSessionHandle;
 	getFinalText: () => string;
 }> {
-	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta } = input;
+	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta, onToolEvent } = input;
 	const agentDir = getAgentDir();
 	const loadExtensions = needsExtensionTools(agent.tools);
 
@@ -175,8 +176,24 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 	});
 
 	let lastAssistantText = "";
+	const summarizeToolArgs = (args: unknown): string | undefined => {
+		if (!args || typeof args !== "object") return undefined;
+		const rec = args as Record<string, unknown>;
+		for (const key of ["path", "file", "command", "pattern", "query", "url", "message"]) {
+			if (typeof rec[key] === "string" && rec[key]) {
+				return rec[key].replace(/\s+/g, " ").slice(0, 60);
+			}
+		}
+		return undefined;
+	};
 	const unsubscribe = session.subscribe((event) => {
-		if (event.type === "message_update") {
+		if (event.type === "tool_execution_start") {
+			const e = event as { toolName?: string; args?: unknown };
+			if (e.toolName) onToolEvent?.({ type: "start", toolName: e.toolName, detail: summarizeToolArgs(e.args) });
+		} else if (event.type === "tool_execution_end") {
+			const e = event as { toolName?: string };
+			if (e.toolName) onToolEvent?.({ type: "end", toolName: e.toolName });
+		} else if (event.type === "message_update") {
 			const ae = event.assistantMessageEvent;
 			if (ae && ae.type === "text_delta" && typeof ae.delta === "string") {
 				onTextDelta(ae.delta);
@@ -364,6 +381,7 @@ export class SubagentManager {
 			output: "",
 			worktree,
 			groupId: input.groupId,
+			toolCalls: 0,
 		};
 
 		this.runs.set(id, run);
@@ -434,6 +452,17 @@ export class SubagentManager {
 				parentCtx,
 				contactSupervisorTool: this.buildContactSupervisorTool(run),
 				onTextDelta: (delta) => appendLogBounded(run.logFile, delta),
+				onToolEvent: (ev) => {
+					if (ev.type === "start") {
+						run.toolCalls += 1;
+						run.currentTool = ev.detail ? `${ev.toolName} ${ev.detail}` : ev.toolName;
+						run.lastActivity = run.currentTool;
+						appendLogBounded(run.logFile, `\n[tool] ${run.currentTool}\n`);
+					} else {
+						run.currentTool = undefined;
+					}
+					this.notifyChange();
+				},
 			});
 			handle = created.handle;
 			run.session = handle;
@@ -453,6 +482,7 @@ export class SubagentManager {
 		} finally {
 			run.endedAt = Date.now();
 			run.session = undefined;
+			run.currentTool = undefined;
 			if (run.pendingQuestion) {
 				run.pendingQuestion.reject(new Error(`Run ${run.id} ended (${run.status}).`));
 				run.pendingQuestion = undefined;
@@ -604,7 +634,10 @@ export class SubagentManager {
 		const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_MS;
 		const targets = options.id
 			? (() => {
-					const r = this.resolveRun(options.id);
+					const q = options.id.trim();
+					const byGroup = [...this.runs.values()].filter((r) => r.groupId === q || (r.groupId && r.groupId.startsWith(q)));
+					if (byGroup.length > 0) return byGroup;
+					const r = this.resolveRun(q);
 					if (!r) throw new Error(`Unknown run ID "${options.id}".`);
 					return [r];
 				})()

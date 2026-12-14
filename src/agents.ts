@@ -126,6 +126,50 @@ export function loadSettingsOverrides(agentDir = getAgentDir()): Record<string, 
 	}
 }
 
+export function saveAgentOverride(
+	agentName: string,
+	patch: AgentOverride | null,
+	agentDir = getAgentDir(),
+): void {
+	const settingsPath = path.join(agentDir, "settings.json");
+	fs.mkdirSync(agentDir, { recursive: true });
+	let root: Record<string, unknown> = {};
+	try {
+		const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			root = parsed as Record<string, unknown>;
+		}
+	} catch {
+		// Start fresh if settings.json doesn't exist yet
+	}
+	const subagents =
+		root.subagents && typeof root.subagents === "object" && !Array.isArray(root.subagents)
+			? { ...(root.subagents as Record<string, unknown>) }
+			: {};
+	const overrides =
+		subagents.agentOverrides && typeof subagents.agentOverrides === "object" && !Array.isArray(subagents.agentOverrides)
+			? { ...(subagents.agentOverrides as Record<string, AgentOverride>) }
+			: {};
+
+	if (patch === null) {
+		delete overrides[agentName];
+	} else {
+		const merged: AgentOverride = { ...(overrides[agentName] ?? {}), ...patch };
+		if (merged.model === undefined) delete merged.model;
+		if (merged.thinking === undefined) delete merged.thinking;
+		if (merged.disabled === undefined) delete merged.disabled;
+		if (Object.keys(merged).length === 0) delete overrides[agentName];
+		else overrides[agentName] = merged;
+	}
+
+	subagents.agentOverrides = overrides;
+	root.subagents = subagents;
+
+	const tmpPath = `${settingsPath}.${process.pid}.tmp`;
+	fs.writeFileSync(tmpPath, `${JSON.stringify(root, null, 2)}\n`, "utf8");
+	fs.renameSync(tmpPath, settingsPath);
+}
+
 export function discoverAgents(options: { cwd: string; agentDir?: string; includeDisabled?: boolean }): AgentDef[] {
 	const agentDir = options.agentDir ?? getAgentDir();
 	const byName = new Map<string, AgentDef>();

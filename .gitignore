@@ -1,4 +1,5 @@
 node_modules/
 .pi/
+demo/
 *.log
 .DS_Store
