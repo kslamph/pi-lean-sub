@@ -1,15 +1,15 @@
 {
-	"name": "pi-lean-subagents",
+	"name": "pi-lean-sub",
 	"version": "0.1.0",
 	"description": "Lean, zero-dependency subagent orchestration for Pi: two tools, in-process sessions, parallel fan-out, resume/steer/reply, git worktree isolation, bounded prompt footprint",
 	"author": "kslamph",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/kslamph/pi-lean-subagents.git"
+		"url": "git+https://github.com/kslamph/pi-lean-sub.git"
 	},
-	"homepage": "https://github.com/kslamph/pi-lean-subagents#readme",
+	"homepage": "https://github.com/kslamph/pi-lean-sub#readme",
 	"bugs": {
-		"url": "https://github.com/kslamph/pi-lean-subagents/issues"
+		"url": "https://github.com/kslamph/pi-lean-sub/issues"
 	},
 	"keywords": [
 		"pi-package",

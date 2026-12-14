@@ -1,4 +1,4 @@
-# pi-lean-subagents
+# pi-lean-sub
 
 Lean, zero-runtime-dependency subagent orchestration for [Pi](https://pi.dev). Drop-in replacement for `pi-subagents` keeping the features that actually get used while cutting parent prompt footprint by ~74–85%.
 
@@ -14,7 +14,7 @@ Lean, zero-runtime-dependency subagent orchestration for [Pi](https://pi.dev). D
 ```bash
 pi install /home/kslam/piext/pi-lean-subagents
 # or once published:
-pi install npm:pi-lean-subagents
+pi install npm:pi-lean-sub
 ```
 
 Remove `npm:pi-subagents` from `~/.pi/agent/settings.json` first, since both register `subagent`.
@@ -56,7 +56,7 @@ Remove `npm:pi-subagents` from `~/.pi/agent/settings.json` first, since both reg
 
 Measured by `npm test` (description + JSON schema + `promptSnippet`):
 
-| Component | `pi-subagents` 0.90.0 | `pi-lean-subagents` |
+| Component | `pi-subagents` 0.90.0 | `pi-lean-sub` |
 |---|---:|---:|
 | Active tool declarations | 4 tools, 5,775 chars (compact) / 10,429 chars (full) | **2 tools, 1,632 chars** (`subagent` 1,040, `subagent_manage` 592) |
 | Bundled skills in `<skills>` | 2 skills, 448 chars (+9,181 if read) | **0** |

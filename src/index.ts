@@ -10,8 +10,8 @@ import {
 } from "./schemas.ts";
 import type { RunRecord } from "./types.ts";
 
-const STATUS_KEY = "pi-lean-subagents";
-const WAKE_CUSTOM_TYPE = "pi-lean-subagents-wake";
+const STATUS_KEY = "pi-lean-sub";
+const WAKE_CUSTOM_TYPE = "pi-lean-sub-wake";
 
 function formatRunLine(r: RunRecord): string {
 	const dur = ((r.endedAt ?? Date.now()) - r.startedAt) / 1000;
