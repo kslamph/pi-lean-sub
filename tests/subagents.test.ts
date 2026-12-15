@@ -15,7 +15,7 @@ import {
 	SubagentManageParams,
 	SubagentParams,
 } from "../src/schemas.ts";
-import { filterPickerItems, renderProgressTreeLines, resolveCandidateModels } from "../src/tui.ts";
+import { filterPickerItems, renderProgressTreeLines, resolveAgentModel, resolveCandidateModels, supportedThinkingLevels } from "../src/tui.ts";
 import type { RunRecord } from "../src/types.ts";
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "../src/worktree.ts";
 
@@ -111,7 +111,7 @@ describe("agents discovery and overrides", () => {
 		assert.equal(worker.thinking, "high");
 
 		const parsed = parseModelSpec("cpa/glm-5.4:max");
-		assert.deepEqual(parsed, { provider: "cpa", modelId: "glm-5.4", thinking: "xhigh" });
+		assert.deepEqual(parsed, { provider: "cpa", modelId: "glm-5.4", thinking: "max" });
 
 		const md = parseAgentMarkdown("---\nname: x\ntools: [read, bash]\n---\nHello", "project", "/tmp/x.md");
 		assert.deepEqual(md?.tools, ["read", "bash"]);
@@ -363,5 +363,81 @@ describe("TUI progress tree & settings override persistence", () => {
 
 		assert.deepEqual(filterPickerItems(models, "cpa glm"), ["cpa/glm-5.4"]);
 		assert.deepEqual(filterPickerItems(models, "opus"), ["cpa/claude-opus-5-5"]);
+	});
+});
+
+describe("model-aware thinking choices", () => {
+	it("filters thinking levels by the selected model's capabilities", () => {
+		assert.deepEqual(supportedThinkingLevels(undefined), [
+			"off",
+			"minimal",
+			"low",
+			"medium",
+			"high",
+			"xhigh",
+			"max",
+		]);
+		assert.deepEqual(supportedThinkingLevels({ provider: "cpa", id: "plain", reasoning: false } as never), ["off"]);
+		assert.deepEqual(supportedThinkingLevels({ provider: "cpa", id: "base", reasoning: true } as never), [
+			"off",
+			"minimal",
+			"low",
+			"medium",
+			"high",
+		]);
+		assert.deepEqual(
+			supportedThinkingLevels({
+				provider: "cpa",
+				id: "mapped",
+				reasoning: true,
+				thinkingLevelMap: { minimal: null, high: "deep", xhigh: "max" },
+			} as never),
+			["off", "low", "medium", "high", "xhigh"],
+		);
+		assert.deepEqual(
+			supportedThinkingLevels({
+				provider: "cpa",
+				id: "max-only",
+				reasoning: true,
+				thinkingLevelMap: { max: "max" },
+			} as never),
+			["off", "minimal", "low", "medium", "high", "max"],
+		);
+		assert.deepEqual(
+			supportedThinkingLevels({
+				provider: "cpa",
+				id: "muse-ember-1.1-free",
+				reasoning: true,
+				thinkingLevelMap: {
+					off: null,
+					minimal: "minimal",
+					low: "low",
+					medium: "medium",
+					high: "high",
+					xhigh: "xhigh",
+					max: "max",
+				},
+			} as never),
+			["minimal", "low", "medium", "high", "xhigh", "max"],
+		);
+	});
+
+	it("resolves the effective model from the agent model spec or parent model", () => {
+		const parent = { provider: "cpa", id: "parent", reasoning: true, maxTokens: 8192 };
+		const target = { provider: "cpa", id: "target", reasoning: false, maxTokens: 8192 };
+		const fakeCtx = {
+			model: parent,
+			modelRegistry: {
+				find: (provider: string, id: string) =>
+					provider === "cpa" && id === "target" ? target : undefined,
+				getAll: () => [parent, target],
+			},
+		};
+		assert.equal(resolveAgentModel(fakeCtx as never, undefined), parent);
+		assert.equal(resolveAgentModel(fakeCtx as never, "cpa/target"), target);
+		assert.equal(resolveAgentModel(fakeCtx as never, "cpa/target:max"), target);
+		assert.equal(resolveAgentModel(fakeCtx as never, "target"), target);
+		assert.equal(resolveAgentModel(fakeCtx as never, "other/target"), undefined);
+		assert.equal(resolveAgentModel(fakeCtx as never, "cpa/missing"), undefined);
 	});
 });

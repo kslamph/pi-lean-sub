@@ -1,6 +1,8 @@
+import type { Model } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import { discoverAgents, getAgentDir, saveAgentOverride } from "./agents.ts";
+import { discoverAgents, getAgentDir, parseModelSpec, saveAgentOverride } from "./agents.ts";
 import { readLogTail } from "./runner.ts";
 import type { RunRecord, ThinkingLevel } from "./types.ts";
 
@@ -11,7 +13,7 @@ const REFRESH_MS = 1000;
 const BORDER_COLOR = "\x1b[38;2;122;162;247m";
 const RESET = "\x1b[0m";
 
-const THINKING_CHOICES: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const THINKING_CHOICES: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 function padRight(text: string, width: number): string {
 	return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
@@ -394,6 +396,29 @@ export function resolveCandidateModels(ctx: Pick<ExtensionContext, "modelRegistr
 	return [...new Set(source.map((m) => `${m.provider}/${m.id}`))].sort();
 }
 
+/** Thinking levels a model accepts; delegates to pi's own model capability logic. */
+export function supportedThinkingLevels(model: Model<any> | undefined): ThinkingLevel[] {
+	if (!model) return [...THINKING_CHOICES];
+	return getSupportedThinkingLevels(model);
+}
+
+/** Effective model for an agent: its configured model spec, else the parent session model. */
+export function resolveAgentModel(
+	ctx: Pick<ExtensionContext, "modelRegistry" | "model">,
+	modelSpec: string | undefined,
+): Model<any> | undefined {
+	const parsed = parseModelSpec(modelSpec);
+	if (!parsed.modelId) return ctx.model;
+	if (parsed.provider) {
+		const exact = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+		if (exact) return exact;
+		return ctx.modelRegistry
+			.getAll()
+			.find((m) => m.provider === parsed.provider && m.id === parsed.modelId && "maxTokens" in m);
+	}
+	return ctx.modelRegistry.getAll().find((m) => m.id === parsed.modelId && "maxTokens" in m);
+}
+
 class SearchablePicker implements Component {
 	private readonly tui: TUI;
 	private readonly theme: Theme;
@@ -540,9 +565,12 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 			saveAgentOverride(agent.name, { model: choice === "(inherit parent model)" ? undefined : choice }, agentDir);
 			ctx.ui.notify(`Updated ${agent.name} model → ${choice}`, "info");
 		} else if (action.startsWith("Set thinking")) {
-			const choice = await ctx.ui.select(`Select thinking level for "${agent.name}"`, [
+			const model = resolveAgentModel(ctx, agent.model);
+			const levels = supportedThinkingLevels(model);
+			const modelLabel = model ? `${model.provider}/${model.id}` : (agent.model ?? "parent model");
+			const choice = await ctx.ui.select(`Select thinking level for "${agent.name}" (${modelLabel})`, [
 				"(default)",
-				...THINKING_CHOICES,
+				...levels,
 			]);
 			if (!choice) continue;
 			saveAgentOverride(agent.name, { thinking: choice === "(default)" ? undefined : choice }, agentDir);

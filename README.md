@@ -50,7 +50,7 @@ Or add `"npm:pi-lean-sub"` to `packages` in `~/.pi/agent/settings.json` (remove 
 
 - **`Alt+S`** or **`/subagents`** — opens the interactive subagent progress tree & live-tailing execution detail overlay (`↑`/`↓` navigate, `Space` fold/expand parallel group, `Enter` inspect live tool/log stream, `x` stop, `m` model config, `Esc`/`q` close). Supports tab-autocompleted subcommands: `/subagents models`, `/subagents list`, `/subagents stop <id>` (autocompletes active run IDs), and `/subagents stop-all`.
 - **`Alt+T`** — folds/expands the live progress tree widget below the editor (auto-hides when idle).
-- **`/subagents-models`** — interactive TUI to set per-agent `model`, `thinking`, or `enabled/disabled` and persist to `~/.pi/agent/settings.json` (`subagents.agentOverrides`).
+- **`/subagents-models`** — interactive TUI to set per-agent `model`, `thinking` (choices limited to the levels the selected model supports), or `enabled/disabled` and persist to `~/.pi/agent/settings.json` (`subagents.agentOverrides`).
 - **Footer status** shows active running / needs-reply counts + `Alt+S` while active and clears when idle.
 
 ## Measured Prompt Footprint

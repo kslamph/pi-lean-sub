@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { BUILTIN_AGENTS } from "./builtins.ts";
 import type { AgentDef, AgentOverride, AgentSource, ThinkingLevel } from "./types.ts";
 
-const VALID_THINKING = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
+const VALID_THINKING = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 export function getAgentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
@@ -13,7 +13,6 @@ export function getAgentDir(): string {
 export function normalizeThinking(value: string | undefined): ThinkingLevel | undefined {
 	if (!value) return undefined;
 	const lower = value.trim().toLowerCase();
-	if (lower === "max") return "xhigh";
 	return VALID_THINKING.has(lower as ThinkingLevel) ? (lower as ThinkingLevel) : undefined;
 }
 
