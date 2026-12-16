@@ -180,7 +180,7 @@ export function registerLeanSubagents(
 				if (!params.agent?.trim() || !params.task?.trim()) {
 					return {
 						isError: true,
-						content: [{ type: "text", text: "Provide { agent, task }, { tasks: [...] }, or { resume, task }." }],
+						content: [{ type: "text", text: "Provide { agent, task }, { tasks: [...] }, or { resume, task }. status/wait/steer/reply/stop/logs live on subagent_manage." }],
 						details: {},
 					};
 				}
