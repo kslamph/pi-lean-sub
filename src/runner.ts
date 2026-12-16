@@ -588,7 +588,7 @@ export class SubagentManager {
 		const run = this.resolveRun(idOrPrefix);
 		if (!run) throw new Error(`Unknown run ID "${idOrPrefix}".`);
 		if (!run.session || run.status !== "running") {
-			throw new Error(`Run ${run.id} is ${run.status}; cannot steer.`);
+			return `Run ${run.id} is ${run.status}; cannot steer (running only).\n${this.formatCompactResult(run)}`;
 		}
 		await run.session.steer(message);
 		appendLogBounded(run.logFile, `\n[steer] ${message}\n`);

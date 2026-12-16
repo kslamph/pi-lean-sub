@@ -39,5 +39,5 @@ export const SubagentManageParams = Type.Object({
 });
 
 export const SUBAGENT_MANAGE_DESCRIPTION =
-	"Control subagents: list, status, steer, reply (to child question), wait, stop, logs, or cleanup worktree.";
+	"Control subagents: list, status, steer (running only), reply (to child question), wait, stop (no id = all), logs, or cleanup worktree.";
 export const SUBAGENT_MANAGE_SNIPPET = "List, inspect, steer, reply to, wait for, stop, or read logs of subagents.";
