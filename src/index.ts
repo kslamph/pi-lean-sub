@@ -168,7 +168,7 @@ export function registerLeanSubagents(
 					const { groupId, runs } = await manager.launchParallel(params.tasks, isAsync, ctx, baseCwd);
 					if (isAsync) {
 						const lines = [
-							`Started ${params.tasks.length} parallel subagents (group ${groupId}). You will be woken when all finish.`,
+							`Started ${params.tasks.length} parallel subagents (group ${groupId}; status/wait/stop accept it). You will be woken when all finish.`,
 							...runs.map(formatRunLine),
 						];
 						return { content: [{ type: "text", text: lines.join("\n") }], details: { groupId, runIds: runs.map((r) => r.id) } };
@@ -245,6 +245,10 @@ export function registerLeanSubagents(
 
 					case "status": {
 						if (params.id) {
+							const group = manager.resolveGroup(params.id);
+							if (group.length > 0) {
+								return { content: [{ type: "text", text: group.map(formatRunLine).join("\n") }], details: { groupId: params.id, runIds: group.map((r) => r.id) } };
+							}
 							const run = manager.resolveRun(params.id);
 							if (!run) return { isError: true, content: [{ type: "text", text: `Unknown run ID "${params.id}".` }], details: {} };
 							return { content: [{ type: "text", text: manager.formatCompactResult(run) }], details: { runId: run.id, status: run.status } };

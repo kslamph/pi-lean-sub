@@ -605,7 +605,18 @@ export class SubagentManager {
 		return `Replied to ${run.id} (${run.agent}).`;
 	}
 
+	/** Runs belonging to a group id (grp-...); empty if none. */
+	resolveGroup(idOrPrefix: string): RunRecord[] {
+		const q = idOrPrefix.trim();
+		if (!q.startsWith("grp-")) return [];
+		return [...this.runs.values()].filter((r) => r.groupId?.startsWith(q));
+	}
+
 	async stopRun(idOrPrefix: string): Promise<string> {
+		const group = this.resolveGroup(idOrPrefix);
+		if (group.length > 0) {
+			return (await Promise.all(group.map((r) => this.stopRun(r.id)))).join("\n");
+		}
 		const run = this.resolveRun(idOrPrefix);
 		if (!run) throw new Error(`Unknown run ID "${idOrPrefix}".`);
 		if (run.status !== "running" && run.status !== "waiting_reply") {

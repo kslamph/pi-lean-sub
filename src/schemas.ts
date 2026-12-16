@@ -32,7 +32,7 @@ export const SubagentManageParams = Type.Object({
 	action: Type.String({
 		enum: ["list", "status", "steer", "reply", "wait", "stop", "logs", "cleanup"],
 	}),
-	id: Type.Optional(Type.String({ description: "Run ID/prefix." })),
+	id: Type.Optional(Type.String({ description: "Run ID/prefix (status/wait/stop also take grp- id)." })),
 	message: Type.Optional(Type.String({ description: "Steer/reply text." })),
 	timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Wait ms." })),
 	maxBytes: Type.Optional(Type.Integer({ minimum: 256, description: "Log tail bytes." })),
