@@ -16,7 +16,7 @@ Lean, zero-runtime-dependency subagent orchestration for [Pi](https://pi.dev). D
 pi install npm:pi-lean-sub
 ```
 
-Or add `"npm:pi-lean-sub"` to `packages` in `~/.pi/agent/settings.json` (remove `npm:pi-subagents` first, since both register `subagent`).
+Or add `"npm:pi-lean-sub"` to `packages` in `~/.pi/agent/settings.json` (remove `npm:pi-subagents` first, since both register `subagent`). Restart the Pi session after swapping: live children from the old package fail and the tool list can shrink mid-session.
 
 ## Tools
 
