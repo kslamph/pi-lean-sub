@@ -183,7 +183,7 @@ export function registerLeanSubagents(
 						];
 						return { content: [{ type: "text", text: lines.join("\n") }], details: { groupId, runIds: runs.map((r) => r.id) } };
 					}
-					const summary = runs.map((r) => manager.formatCompactResult(r)).join("\n\n---\n\n");
+					const summary = manager.formatResults(runs);
 					return { content: [{ type: "text", text: summary }], details: { groupId, runIds: runs.map((r) => r.id) } };
 				}
 

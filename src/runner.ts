@@ -15,6 +15,8 @@ import { cleanupWorktree, createWorktree, summarizeWorktree } from "./worktree.t
 
 const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
 const INLINE_OUTPUT_MAX = 16_000;
+/** Per-run output floor when several runs share the INLINE_OUTPUT_MAX budget. */
+const MULTI_OUTPUT_MIN = 2_000;
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_WAIT_MS = 300_000;
 const DEFAULT_CONCURRENCY = 4;
@@ -60,10 +62,11 @@ function extractAssistantText(messages: readonly unknown[]): string {
 	return "";
 }
 
-function truncateInline(text: string, logFile: string, runId: string): string {
-	if (text.length <= INLINE_OUTPUT_MAX) return text;
-	const head = text.slice(0, INLINE_OUTPUT_MAX);
-	return `${head}\n\n[truncated ${text.length - INLINE_OUTPUT_MAX} chars; use subagent_manage({ action: "logs", id: "${runId}" }) or read ${logFile}]`;
+function truncateInline(text: string, logFile: string, runId: string, max = INLINE_OUTPUT_MAX): string {
+	if (text.length <= max) return text;
+	const head = text.slice(0, max);
+	const more = max < INLINE_OUTPUT_MAX ? `subagent_manage({ action: "status", id: "${runId}" }), ` : "";
+	return `${head}\n\n[truncated ${text.length - max} chars; use ${more}subagent_manage({ action: "logs", id: "${runId}" }) or read ${logFile}]`;
 }
 
 function appendLogBounded(logFile: string, chunk: string): void {
@@ -535,7 +538,7 @@ export class SubagentManager {
 			});
 			await Promise.all(workers);
 			if (isAsync) {
-				const summary = runs.map((r) => this.formatCompactResult(r)).join("\n\n---\n\n");
+				const summary = this.formatResults(runs);
 				this.callbacks.onWake?.(
 					`<subagent-batch-complete groupId="${groupId}" count="${runs.length}">\n${summary}\n</subagent-batch-complete>`,
 					{ groupId, count: runs.length },
@@ -570,7 +573,7 @@ export class SubagentManager {
 					}
 				});
 				await Promise.all(slots);
-				const summary = runs.filter(Boolean).map((r) => this.formatCompactResult(r)).join("\n\n---\n\n");
+				const summary = this.formatResults(runs.filter(Boolean));
 				this.callbacks.onWake?.(
 					`<subagent-batch-complete groupId="${groupId}" count="${runs.length}">\n${summary}\n</subagent-batch-complete>`,
 					{ groupId, count: runs.length },
@@ -681,7 +684,7 @@ export class SubagentManager {
 			});
 		}
 
-		return targets.map((r) => this.formatCompactResult(r)).join("\n\n---\n\n");
+		return this.formatResults(targets);
 	}
 
 	cleanupRunWorktree(idOrPrefix: string, deleteBranch = false): string {
@@ -694,7 +697,13 @@ export class SubagentManager {
 		return cleanupWorktree(run.worktree, deleteBranch);
 	}
 
-	formatCompactResult(run: RunRecord): string {
+	/** Several runs' results sharing one INLINE_OUTPUT_MAX output budget (floor MULTI_OUTPUT_MIN each). */
+	formatResults(runs: readonly RunRecord[]): string {
+		const perRun = runs.length > 1 ? Math.max(MULTI_OUTPUT_MIN, Math.floor(INLINE_OUTPUT_MAX / runs.length)) : INLINE_OUTPUT_MAX;
+		return runs.map((r) => this.formatCompactResult(r, perRun)).join("\n\n---\n\n");
+	}
+
+	formatCompactResult(run: RunRecord, maxOutput = INLINE_OUTPUT_MAX): string {
 		const dur = ((run.endedAt ?? Date.now()) - run.startedAt) / 1000;
 		const header = `[${run.id}] ${run.agent} (${run.status}, ${dur.toFixed(1)}s)`;
 		const lines = [header];
@@ -703,7 +712,7 @@ export class SubagentManager {
 			lines.push(`Reply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })`);
 		}
 		if (run.error) lines.push(`Error: ${run.error}`);
-		if (run.output) lines.push(truncateInline(run.output, run.logFile, run.id));
+		if (run.output) lines.push(truncateInline(run.output, run.logFile, run.id, maxOutput));
 		if (run.worktreeSummary) lines.push(`Worktree:\n${run.worktreeSummary}`);
 		return lines.join("\n");
 	}

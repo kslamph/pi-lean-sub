@@ -441,3 +441,33 @@ describe("model-aware thinking choices", () => {
 		assert.equal(resolveAgentModel(fakeCtx as never, "cpa/missing"), undefined);
 	});
 });
+
+describe("multi-run result budget", () => {
+	it("splits the inline output budget across runs in batch results", () => {
+		const mgr = new SubagentManager({ agentDir: makeTempDir("pi-lean-sub-budget-") });
+		const mk = (id: string, len: number): RunRecord => ({
+			id,
+			agent: "worker",
+			label: "worker",
+			task: "t",
+			cwd: "/tmp",
+			status: "completed",
+			async: true,
+			startedAt: Date.now() - 1000,
+			endedAt: Date.now(),
+			logFile: `/tmp/${id}.log`,
+			output: "x".repeat(len),
+			toolCalls: 0,
+		});
+
+		const single = mgr.formatResults([mk("r0", 15_000)]);
+		assert.doesNotMatch(single, /truncated/);
+
+		const batch = mgr.formatResults(["r1", "r2", "r3", "r4"].map((id) => mk(id, 10_000)));
+		assert.ok(batch.length < 17_500, `batch length ${batch.length}`);
+		assert.equal((batch.match(/truncated 6000 chars; use subagent_manage\(\{ action: "status"/g) ?? []).length, 4);
+
+		const many = mgr.formatResults(Array.from({ length: 20 }, (_, i) => mk(`m${i}`, 2_500)));
+		assert.equal((many.match(/truncated 500 chars/g) ?? []).length, 20);
+	});
+});
