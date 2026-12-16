@@ -25,7 +25,7 @@ export const SubagentParams = Type.Object({
 });
 
 export const SUBAGENT_DESCRIPTION =
-	"Run a subagent (single, parallel via tasks, or resume). Async runs wake you on completion.";
+	"Run a subagent (single, parallel via tasks, or resume). Async runs wake you on completion. Parallel writers need worktree:true.";
 export const SUBAGENT_SNIPPET = "Delegate work to child agents (single, parallel, or resume).";
 
 export const SubagentManageParams = Type.Object({

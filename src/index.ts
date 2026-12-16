@@ -167,8 +167,18 @@ export function registerLeanSubagents(
 				if (params.tasks && params.tasks.length > 0) {
 					const { groupId, runs } = await manager.launchParallel(params.tasks, isAsync, ctx, baseCwd);
 					if (isAsync) {
+						const sharedCwd = new Map<string, number>();
+						for (const t of params.tasks) {
+							if (t.worktree) continue;
+							const key = t.cwd ?? baseCwd;
+							sharedCwd.set(key, (sharedCwd.get(key) ?? 0) + 1);
+						}
+						const collide = [...sharedCwd.values()].some((n) => n > 1);
 						const lines = [
 							`Started ${params.tasks.length} parallel subagents (group ${groupId}; status/wait/stop accept it). You will be woken when all finish.`,
+							...(collide
+								? ["WARNING: 2+ tasks share a cwd without worktree:true; parallel writers will collide. If they write files, stop and re-dispatch with worktree:true."]
+								: []),
 							...runs.map(formatRunLine),
 						];
 						return { content: [{ type: "text", text: lines.join("\n") }], details: { groupId, runIds: runs.map((r) => r.id) } };
