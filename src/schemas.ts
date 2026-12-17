@@ -13,7 +13,7 @@ const ParallelTaskSchema = Type.Object(
 );
 
 export const SubagentParams = Type.Object({
-	agent: Type.Optional(Type.String({ description: "Agent name (worker, reviewer, scout, oracle, ...)." })),
+	agent: Type.Optional(Type.String({ description: "Agent name; required unless tasks or resume is given. An unknown name returns the available list." })),
 	task: Type.Optional(Type.String({ description: "Task or resume message." })),
 	tasks: Type.Optional(Type.Array(ParallelTaskSchema, { minItems: 1, description: "Parallel tasks." })),
 	resume: Type.Optional(Type.String({ description: "Run ID to resume." })),
