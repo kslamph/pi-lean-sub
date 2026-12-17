@@ -44,7 +44,7 @@ Or add `"npm:pi-lean-sub"` to `packages` in `~/.pi/agent/settings.json` (remove 
 
 ## Built-in Agents
 
-`scout`, `worker`, `reviewer`, `oracle`, `researcher`, `delegate` — concise prompts (~400–650 chars each). Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.
+`worker`, `reviewer`, `oracle`, `researcher` — concise prompts (~400–650 chars each). Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.
 
 ## Commands & Shortcuts (0 prompt tokens)
 

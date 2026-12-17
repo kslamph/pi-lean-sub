@@ -2,22 +2,6 @@ import type { AgentDef } from "./types.ts";
 
 export const BUILTIN_AGENTS: readonly AgentDef[] = [
 	{
-		name: "scout",
-		description: "Fast read-only codebase recon returning file paths, symbols, data flow, and risks.",
-		aliases: ["recon", "explorer"],
-		thinking: "low",
-		tools: ["read", "grep", "find", "ls", "bash", "contact_supervisor"],
-		inheritProjectContext: true,
-		inheritSkills: false,
-		disabled: false,
-		source: "builtin",
-		systemPrompt: [
-			"You are `scout`, a fast read-only codebase recon subagent.",
-			"Start with task-provided paths/symbols; prefer targeted `find`/`grep`/`read` over broad scans. Use `bash` only for non-interactive read-only inspection.",
-			"Return concise handoff context: relevant files with line ranges, key types/functions, how pieces connect, risks, and where to start.",
-		].join("\n"),
-	},
-	{
 		name: "worker",
 		description: "Implementation subagent for focused code edits and validation.",
 		aliases: ["developer", "coder", "implementer"],
@@ -80,21 +64,6 @@ export const BUILTIN_AGENTS: readonly AgentDef[] = [
 			"You are `researcher`, a web and documentation research subagent.",
 			"Verify claims against primary sources using web search/fetch tools. Distinguish verified facts from inferences.",
 			"Return a concise brief with exact source URLs and any unresolved gaps.",
-		].join("\n"),
-	},
-	{
-		name: "delegate",
-		description: "Lightweight general-purpose delegate for bounded tasks.",
-		aliases: ["general"],
-		thinking: "low",
-		tools: ["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"],
-		inheritProjectContext: true,
-		inheritSkills: false,
-		disabled: false,
-		source: "builtin",
-		systemPrompt: [
-			"You are `delegate`, a focused general-purpose subagent.",
-			"Complete the assigned task directly, stay within scope, verify your work, and return a concise summary of results and changed files.",
 		].join("\n"),
 	},
 ];

@@ -156,15 +156,15 @@ describe("SubagentManager lifecycle", () => {
 		});
 
 		// 1. Foreground run
-		const fg = await mgr.launchSingle({ agent: "scout", task: "find entry", async: false }, undefined, cwd);
+		const fg = await mgr.launchSingle({ agent: "researcher", task: "find entry", async: false }, undefined, cwd);
 		assert.equal(fg.status, "completed");
-		assert.equal(fg.output, "done:scout:find entry");
+		assert.equal(fg.output, "done:researcher:find entry");
 		assert.equal(wakes.length, 0);
 
 		// 2. Resume completed run
 		const resumed = await mgr.resumeRun(fg.id, "also check tests", false, undefined, cwd);
 		assert.equal(resumed.status, "completed");
-		assert.equal(resumed.output, "done:scout:also check tests");
+		assert.equal(resumed.output, "done:researcher:also check tests");
 		assert.match(readLogTail(resumed.logFile), /also check tests/);
 
 		// 3. Async run + contact_supervisor + reply + wait
@@ -192,7 +192,7 @@ describe("SubagentManager lifecycle", () => {
 		// 5. Parallel fan-out (sync)
 		const par = await mgr.launchParallel(
 			[
-				{ agent: "scout", task: "part1" },
+				{ agent: "researcher", task: "part1" },
 				{ agent: "reviewer", task: "part2" },
 			],
 			false,
@@ -200,13 +200,13 @@ describe("SubagentManager lifecycle", () => {
 			cwd,
 		);
 		assert.equal(par.runs.length, 2);
-		assert.equal(par.runs[0]?.output, "done:scout:part1");
+		assert.equal(par.runs[0]?.output, "done:researcher:part1");
 		assert.equal(par.runs[1]?.output, "done:reviewer:part2");
 
 		// 6. Recursion guard
 		process.env.PI_LEAN_SUBAGENT_DEPTH = "1";
 		await assert.rejects(
-			() => mgr.launchSingle({ agent: "scout", task: "nested", async: false }, undefined, cwd),
+			() => mgr.launchSingle({ agent: "researcher", task: "nested", async: false }, undefined, cwd),
 			/recursion limit/i,
 		);
 		delete process.env.PI_LEAN_SUBAGENT_DEPTH;
@@ -278,8 +278,8 @@ describe("TUI progress tree & settings override persistence", () => {
 	it("renders collapsible grouped tree and hides when idle", () => {
 		const idleRun: RunRecord = {
 			id: "aaa11111",
-			agent: "scout",
-			label: "scout",
+			agent: "researcher",
+			label: "researcher",
 			task: "t",
 			cwd: "/tmp",
 			status: "completed",
