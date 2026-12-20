@@ -30,14 +30,13 @@ export const SUBAGENT_SNIPPET = "Delegate work to child agents (single, parallel
 
 export const SubagentManageParams = Type.Object({
 	action: Type.String({
-		enum: ["list", "status", "steer", "reply", "wait", "stop", "logs", "cleanup"],
+		enum: ["list", "status", "steer", "reply", "stop", "logs", "cleanup"],
 	}),
-	id: Type.Optional(Type.String({ description: "Run ID/prefix (status/wait/stop also take grp- id)." })),
+	id: Type.Optional(Type.String({ description: "Run ID/prefix (status/stop also take grp- id)." })),
 	message: Type.Optional(Type.String({ description: "Steer/reply text." })),
-	timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Wait ms." })),
 	maxBytes: Type.Optional(Type.Integer({ minimum: 256, description: "Log tail bytes." })),
 });
 
 export const SUBAGENT_MANAGE_DESCRIPTION =
-	"Control subagents: list, status, steer (running only), reply (to child question), wait, stop (no id = all), logs, or cleanup worktree.";
-export const SUBAGENT_MANAGE_SNIPPET = "List, inspect, steer, reply to, wait for, stop, or read logs of subagents.";
+	"Control subagents: list, status, steer (running only), reply (to child question), stop (no id = all), logs, or cleanup worktree.";
+export const SUBAGENT_MANAGE_SNIPPET = "List, inspect, steer, reply to, stop, or read logs of subagents.";

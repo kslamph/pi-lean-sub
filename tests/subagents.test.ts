@@ -121,9 +121,24 @@ describe("agents discovery and overrides", () => {
 });
 
 describe("SubagentManager lifecycle", () => {
-	it("runs foreground, background with wake, parallel fan-out, steer, resume, wait, logs, and contact_supervisor reply", async () => {
+	it("runs foreground, background with wake, parallel fan-out, steer, resume, logs, and contact_supervisor reply", async () => {
 		const cwd = makeTempDir("pi-lean-sub-run-");
 		const wakes: string[] = [];
+		const wakeListeners = new Set<(msg: string) => void>();
+		const nextWake = (pattern: RegExp, timeoutMs = 2000) =>
+			new Promise<string>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					wakeListeners.delete(listener);
+					reject(new Error(`No wake matching ${pattern} within ${timeoutMs}ms`));
+				}, timeoutMs);
+				const listener = (msg: string) => {
+					if (!pattern.test(msg)) return;
+					clearTimeout(timer);
+					wakeListeners.delete(listener);
+					resolve(msg);
+				};
+				wakeListeners.add(listener);
+			});
 		let releaseSlow: (() => void) | undefined;
 
 		const factory = makeFakeFactory(async (input, text) => {
@@ -151,7 +166,10 @@ describe("SubagentManager lifecycle", () => {
 			factory,
 			agentDir: cwd, // isolated from real ~/.pi/agent
 			callbacks: {
-				onWake: (msg) => wakes.push(msg),
+				onWake: (msg) => {
+					wakes.push(msg);
+					for (const listener of wakeListeners) listener(msg);
+				},
 			},
 		});
 
@@ -167,13 +185,13 @@ describe("SubagentManager lifecycle", () => {
 		assert.equal(resumed.output, "done:researcher:also check tests");
 		assert.match(readLogTail(resumed.logFile), /also check tests/);
 
-		// 3. Async run + contact_supervisor + reply + wait
+		// 3. Async run + contact_supervisor wakes the parent + reply
+		const questionWake = nextWake(/<subagent-question/);
 		const qRun = await mgr.launchSingle({ agent: "worker", task: "ask-question", async: true }, undefined, cwd);
-		// Wait briefly for child to hit contact_supervisor
-		const waitOut = await mgr.waitForRuns({ id: qRun.id, timeoutMs: 2000 });
+		const questionMsg = await questionWake;
 		assert.equal(qRun.status, "waiting_reply");
-		assert.match(waitOut, /Use option A or B\?/);
-		assert.ok(wakes.some((w) => w.includes("<subagent-question")));
+		assert.match(questionMsg, /Use option A or B\?/);
+		assert.match(questionMsg, new RegExp(`id="${qRun.id}"`));
 
 		mgr.replyRun(qRun.id, "Use option B");
 		await qRun.donePromise;

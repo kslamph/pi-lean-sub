@@ -18,7 +18,6 @@ const INLINE_OUTPUT_MAX = 16_000;
 /** Per-run output floor when several runs share the INLINE_OUTPUT_MAX budget. */
 const MULTI_OUTPUT_MIN = 2_000;
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
-const DEFAULT_WAIT_MS = 300_000;
 const DEFAULT_CONCURRENCY = 4;
 
 export interface ChildSessionFactoryInput {
@@ -227,7 +226,6 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 
 export class SubagentManager {
 	private readonly runs = new Map<string, RunRecord>();
-	private readonly waiters = new Set<() => void>();
 	private readonly factory: ChildSessionFactory;
 	private readonly callbacks: RunnerCallbacks;
 	private readonly agentDir?: string;
@@ -264,7 +262,6 @@ export class SubagentManager {
 	}
 
 	private notifyChange(): void {
-		for (const wake of this.waiters) wake();
 		this.callbacks.onStateChange?.();
 	}
 
@@ -642,49 +639,6 @@ export class SubagentManager {
 	async stopAll(): Promise<void> {
 		const active = [...this.runs.values()].filter((r) => r.status === "running" || r.status === "waiting_reply");
 		await Promise.all(active.map((r) => this.stopRun(r.id)));
-	}
-
-	async waitForRuns(options: { id?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
-		const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_MS;
-		const targets = options.id
-			? (() => {
-					const q = options.id.trim();
-					const byGroup = [...this.runs.values()].filter((r) => r.groupId === q || (r.groupId && r.groupId.startsWith(q)));
-					if (byGroup.length > 0) return byGroup;
-					const r = this.resolveRun(q);
-					if (!r) throw new Error(`Unknown run ID "${options.id}".`);
-					return [r];
-				})()
-			: [...this.runs.values()].filter((r) => r.status === "running" || r.status === "waiting_reply");
-
-		if (targets.length === 0) {
-			return "No active subagents to wait for.";
-		}
-
-		const isSettled = () =>
-			targets.every((r) => r.status !== "running") || targets.some((r) => r.status === "waiting_reply");
-
-		if (!isSettled()) {
-			await new Promise<void>((resolve) => {
-				let done = false;
-				const finish = () => {
-					if (done) return;
-					done = true;
-					clearTimeout(timer);
-					this.waiters.delete(check);
-					options.signal?.removeEventListener("abort", finish);
-					resolve();
-				};
-				const check = () => {
-					if (isSettled()) finish();
-				};
-				const timer = setTimeout(finish, timeoutMs);
-				this.waiters.add(check);
-				options.signal?.addEventListener("abort", finish, { once: true });
-			});
-		}
-
-		return this.formatResults(targets);
 	}
 
 	cleanupRunWorktree(idOrPrefix: string, deleteBranch = false): string {

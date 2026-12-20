@@ -175,7 +175,7 @@ export function registerLeanSubagents(
 						}
 						const collide = [...sharedCwd.values()].some((n) => n > 1);
 						const lines = [
-							`Started ${params.tasks.length} parallel subagents (group ${groupId}; status/wait/stop accept it). You will be woken when all finish.`,
+							`Started ${params.tasks.length} parallel subagents (group ${groupId}; status/stop accept it). You will be woken when all finish.`,
 							...(collide
 								? ["WARNING: 2+ tasks share a cwd without worktree:true; parallel writers will collide. If they write files, stop and re-dispatch with worktree:true."]
 								: []),
@@ -190,7 +190,7 @@ export function registerLeanSubagents(
 				if (!params.agent?.trim() || !params.task?.trim()) {
 					return {
 						isError: true,
-						content: [{ type: "text", text: "Provide { agent, task }, { tasks: [...] }, or { resume, task }. status/wait/steer/reply/stop/logs live on subagent_manage." }],
+						content: [{ type: "text", text: "Provide { agent, task }, { tasks: [...] }, or { resume, task }. status/steer/reply/stop/logs live on subagent_manage." }],
 						details: {},
 					};
 				}
@@ -234,7 +234,7 @@ export function registerLeanSubagents(
 		description: SUBAGENT_MANAGE_DESCRIPTION,
 		promptSnippet: SUBAGENT_MANAGE_SNIPPET,
 		parameters: SubagentManageParams,
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			lastCtx = ctx;
 			const baseCwd = ctx.cwd || process.cwd();
 
@@ -281,11 +281,6 @@ export function registerLeanSubagents(
 							return { isError: true, content: [{ type: "text", text: "reply requires id and message." }], details: {} };
 						}
 						const text = manager.replyRun(params.id, params.message);
-						return { content: [{ type: "text", text }], details: { id: params.id } };
-					}
-
-					case "wait": {
-						const text = await manager.waitForRuns({ id: params.id, timeoutMs: params.timeoutMs, signal });
 						return { content: [{ type: "text", text }], details: { id: params.id } };
 					}
 
