@@ -117,7 +117,7 @@ export function renderProgressTreeLines(runs: readonly RunRecord[], collapsed: b
 
 	const lines = [header];
 	const groups = groupRuns(active);
-	for (const g of groups) {
+	groups.forEach((g, groupIdx) => {
 		if (g.groupId && g.runs.length > 1) {
 			lines.push(`  ▾ ${g.groupId} (${g.runs.length} parallel)`);
 			g.runs.forEach((r, idx) => {
@@ -126,12 +126,14 @@ export function renderProgressTreeLines(runs: readonly RunRecord[], collapsed: b
 				lines.push(`    ${branch} ${statusIcon(r.status)} ${r.agent} [${r.id}] ${formatDuration(r)}${tools} — ${runActivityText(r)}`);
 			});
 		} else {
-			for (const r of g.runs) {
+			g.runs.forEach((r, runIdx) => {
+				const isLast = groupIdx === groups.length - 1 && runIdx === g.runs.length - 1;
+				const branch = isLast ? "└─" : "├─";
 				const tools = r.toolCalls > 0 ? ` · ${r.toolCalls} tools` : "";
-				lines.push(`  ├─ ${statusIcon(r.status)} ${r.agent} [${r.id}] ${formatDuration(r)}${tools} — ${runActivityText(r)}`);
-			}
+				lines.push(`  ${branch} ${statusIcon(r.status)} ${r.agent} [${r.id}] ${formatDuration(r)}${tools} — ${runActivityText(r)}`);
+			});
 		}
-	}
+	});
 	return lines;
 }
 

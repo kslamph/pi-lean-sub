@@ -341,9 +341,25 @@ describe("TUI progress tree & settings override persistence", () => {
 		assert.match(expanded[2]!, /edit src\/pelicanBike\.js/);
 		assert.match(expanded[3]!, /QUESTION: Throw or return NaN\?/);
 
+		assert.match(expanded[2]!, /^    ├─ /);
+		assert.match(expanded[3]!, /^    └─ /);
+
 		const folded = renderProgressTreeLines([active1, active2], true);
 		assert.ok(folded && folded.length === 1);
 		assert.match(folded[0]!, /1 running · 1 needs reply/);
+
+		// Ungrouped runs: only the last top-level run terminates the tree (└─);
+		// earlier ones keep ├─, and a lone run is also └─.
+		const solo1: RunRecord = { ...idleRun, id: "ddd44444", agent: "worker", status: "running", endedAt: undefined, startedAt: Date.now() - 4000 };
+		const solo2: RunRecord = { ...idleRun, id: "eee55555", agent: "reviewer", status: "running", endedAt: undefined, startedAt: Date.now() - 9000 };
+		const soloLines = renderProgressTreeLines([solo2, solo1], false);
+		assert.ok(soloLines && soloLines.length === 3);
+		assert.match(soloLines[1]!, /^  ├─ ● worker \[ddd44444\]/);
+		assert.match(soloLines[2]!, /^  └─ ● reviewer \[eee55555\]/);
+
+		const singleLines = renderProgressTreeLines([solo2], false);
+		assert.ok(singleLines && singleLines.length === 2);
+		assert.match(singleLines[1]!, /^  └─ ● reviewer \[eee55555\]/);
 	});
 
 	it("persists and resets agentOverrides in settings.json without clobbering other keys", () => {
