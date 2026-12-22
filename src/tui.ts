@@ -4,6 +4,7 @@ import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { discoverAgents, getAgentDir, loadWatchdogConfig, parseModelSpec, saveAgentOverride, saveWatchdogConfig } from "./agents.ts";
 import { readLogTail } from "./runner.ts";
+import { isActive } from "./run-state.ts";
 import type { RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
 
 const DETAIL_TAIL_BYTES = 48 * 1024;
@@ -82,8 +83,8 @@ function groupRuns(runs: readonly RunRecord[]): TreeGroup[] {
 	const groups = new Map<string, TreeGroup>();
 	const order: string[] = [];
 	const sorted = [...runs].sort((a, b) => {
-		const aActive = a.status === "running" || a.status === "waiting_reply" ? 0 : 1;
-		const bActive = b.status === "running" || b.status === "waiting_reply" ? 0 : 1;
+		const aActive = isActive(a) ? 0 : 1;
+		const bActive = isActive(b) ? 0 : 1;
 		if (aActive !== bActive) return aActive - bActive;
 		return b.startedAt - a.startedAt;
 	});
@@ -103,7 +104,7 @@ function groupRuns(runs: readonly RunRecord[]): TreeGroup[] {
 
 /** Compact live progress tree shown via ctx.ui.setWidget while subagents are active. */
 export function renderProgressTreeLines(runs: readonly RunRecord[], collapsed: boolean): string[] | undefined {
-	const active = runs.filter((r) => r.status === "running" || r.status === "waiting_reply");
+	const active = runs.filter(isActive);
 	if (active.length === 0) return undefined;
 
 	const running = active.filter((r) => r.status === "running").length;
@@ -357,7 +358,7 @@ export class SubagentDock implements Component {
 				const absIdx = start + i;
 				const cursor = absIdx === this.selectedIdx ? this.theme.fg("accent", "▸ ") : "  ";
 				if (row.kind === "group") {
-					const activeInGroup = row.runs.filter((r) => r.status === "running" || r.status === "waiting_reply").length;
+					const activeInGroup = row.runs.filter(isActive).length;
 					const arrow = row.collapsed ? "▸" : "▾";
 					const gText = `${cursor}${arrow} ${this.theme.fg("accent", row.groupId)} (${row.runs.length} parallel${activeInGroup > 0 ? `, ${activeInGroup} active` : ""})`;
 					body.push(gText);

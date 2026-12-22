@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { cancelledTasksNote, formatProgressSummary, readLogTail, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "./runner.ts";
 import { loadWatchdogConfig } from "./agents.ts";
-import { formatWatchdogState, Watchdog, type WatchdogCompleteFn } from "./watchdog.ts";
+import { formatWatchdogState, Watchdog, type WatchdogCompleteFn, type WatchdogOptions } from "./watchdog.ts";
 import {
 	SUBAGENT_DESCRIPTION,
 	SUBAGENT_MANAGE_DESCRIPTION,
@@ -11,6 +11,7 @@ import {
 	SubagentParams,
 } from "./schemas.ts";
 import { openModelConfigTui, openWatchdogConfigTui, renderProgressTreeLines, SubagentDock } from "./tui.ts";
+import { isActive, isUnwinding } from "./run-state.ts";
 import type { RunRecord } from "./types.ts";
 
 const STATUS_KEY = "pi-lean-sub";
@@ -31,21 +32,20 @@ function formatRunLine(r: RunRecord): string {
 		if (tail) extra += ` · tail:${tail.slice(-120).replace(/\s+/g, " ")}`;
 	}
 	if (r.status === "failed" && r.error) extra += ` — ERROR: ${r.error.replace(/\s+/g, " ").slice(0, 160)}`;
-	if (r.zombie) extra += r.endedAt === undefined ? " · zombie" : " · zombie (tool exited)";
+	if (r.zombie) extra += isUnwinding(r) ? " · zombie" : " · zombie (tool exited)";
 	return `- ${r.id} [${r.status}] ${r.agent} (${r.label}, ${dur.toFixed(1)}s)${extra}`;
 }
 
 export function registerLeanSubagents(
 	pi: ExtensionAPI,
-	options?: { factory?: ChildSessionFactory; agentDir?: string; watchdog?: { completeFn?: WatchdogCompleteFn; getRegistry?: () => unknown; getConfig?: () => import("./types.ts").WatchdogConfig } },
-): { manager: SubagentManager; watchdog?: Watchdog } {
+	options?: { factory?: ChildSessionFactory; agentDir?: string; watchdog?: { completeFn?: WatchdogCompleteFn; getRegistry?: WatchdogOptions["getRegistry"]; getConfig?: WatchdogOptions["getConfig"] } },
+): { manager: SubagentManager; watchdog: Watchdog } {
 	let lastCtx: ExtensionContext | undefined;
 	let disposed = false;
 	let treeCollapsed = false;
 	let dockOpen = false;
 	let refreshTimer: NodeJS.Timeout | undefined;
-	let capturedRegistry: unknown;
-	let watchdog: Watchdog | undefined;
+	let capturedRegistry: ExtensionContext["modelRegistry"] | undefined;
 	const captureRegistry = (ctx: ExtensionContext | undefined) => { try { if (ctx) capturedRegistry = ctx.modelRegistry; } catch {} };
 	const sendWake = (content: string, details: Record<string, unknown>) => { if (disposed) return; try { pi.sendMessage({ customType: WAKE_CUSTOM_TYPE, content, display: true, details }, { deliverAs: "followUp", triggerTurn: true }); } catch {} };
 
@@ -139,21 +139,15 @@ export function registerLeanSubagents(
 		},
 	});
 
-	watchdog = new Watchdog(manager, {
+	const watchdog = new Watchdog(manager, {
 		getConfig: options?.watchdog?.getConfig ?? (() => loadWatchdogConfig(options?.agentDir)),
 		getRegistry: options?.watchdog?.getRegistry ?? (() => capturedRegistry),
 		completeFn: options?.watchdog?.completeFn,
-		onWake: (msg, details) => sendWake(msg, details ?? {}),
+		onWake: (msg, details) => sendWake(msg, details),
 		notify: (msg) => { try { if (lastCtx?.hasUI) lastCtx.ui.notify(msg, "warning"); } catch {} },
 	});
 
-	const watchdogLine = (): string => {
-		try {
-			return watchdog ? formatWatchdogState(watchdog.getState()) : "watchdog: disabled (not initialized)";
-		} catch {
-			return "watchdog: disabled (state unavailable)";
-		}
-	};
+	const watchdogLine = (): string => formatWatchdogState(watchdog.getState());
 
 	pi.registerTool({
 		name: "subagent",
@@ -346,7 +340,7 @@ export function registerLeanSubagents(
 				const idPrefix = trimmed.slice(5).trim().toLowerCase();
 				const active = manager
 					.listRuns()
-					.filter((r) => (r.status === "running" || r.status === "waiting_reply") && r.id.toLowerCase().startsWith(idPrefix));
+					.filter((r) => isActive(r) && r.id.toLowerCase().startsWith(idPrefix));
 				return active.map((r) => ({
 					value: `stop ${r.id}`,
 					label: r.id,
@@ -442,7 +436,7 @@ export function registerLeanSubagents(
 	pi.on("session_shutdown", async () => {
 		disposed = true;
 		stopRefreshTimer();
-		try { watchdog?.stop(); } catch {}
+		watchdog.stop();
 		await manager.stopAll();
 	});
 

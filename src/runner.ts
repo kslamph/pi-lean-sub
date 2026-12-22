@@ -9,11 +9,12 @@ import {
 	type ExtensionContext,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { discoverAgents, getAgentDir, loadWatchdogConfig, normalizeThinking, parseModelSpec, resolveAgent, STOP_TIMEOUT_MAX_MS, STOP_TIMEOUT_MIN_MS } from "./agents.ts";
+import { discoverAgents, getAgentDir, loadWatchdogConfig, normalizeThinking, parseModelSpec, resolveAgent } from "./agents.ts";
+import { isActive, isUnwinding } from "./run-state.ts";
 import type { AgentDef, InFlightTool, ProgressEvent, ProgressPhase, RunProgress, RunRecord, RunSessionHandle, SingleTaskInput, ThinkingLevel } from "./types.ts";
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "./worktree.ts";
 
-const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
+export const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
 const INLINE_OUTPUT_MAX = 16_000;
 /** Per-run output floor when several runs share the INLINE_OUTPUT_MAX budget. */
 const MULTI_OUTPUT_MIN = 2_000;
@@ -29,8 +30,7 @@ export interface ChildSessionFactoryInput {
 	parentCtx?: ExtensionContext;
 	contactSupervisorTool: ToolDefinition;
 	onTextDelta: (text: string) => void;
-	onToolEvent?: (ev: { type: "start" | "end"; toolName: string; detail?: string }) => void;
-	onProgress?: (ev: ProgressEvent) => void;
+	onProgress: (ev: ProgressEvent) => void;
 }
 
 export type ChildSessionFactory = (input: ChildSessionFactoryInput) => Promise<{
@@ -43,8 +43,6 @@ export type ChildSessionFactory = (input: ChildSessionFactoryInput) => Promise<{
 export interface RunnerCallbacks {
 	onWake?: (message: string, details: Record<string, unknown>) => void;
 	onStateChange?: () => void;
-	onRunStarted?: () => void;
-	onRunEnded?: () => void;
 }
 
 export interface WatchdogHooks {
@@ -119,7 +117,6 @@ export function formatProgressSummary(run: RunRecord, now = Date.now()): string 
 		const tools = [...p.inFlight.values()].map((t) => `${t.name}(${formatDurationMs(now - t.startedAt)})`);
 		parts.push(`in-flight=${tools.join(",")}`);
 	}
-	if (run.zombie) parts.push("zombie");
 	return parts.join(" ");
 }
 
@@ -194,7 +191,7 @@ export function readLogTail(logFile: string, maxBytes = 16_384): string {
 	}
 }
 
-/** Pure mapping from a pi-coding-agent session event (1.10.0 shapes) to a ProgressEvent. */
+/** Pure mapping from a pi-coding-agent session event to a ProgressEvent. */
 export function mapSessionEventToProgress(event: unknown, lastAssistantText?: string): ProgressEvent | null {
 	if (!event || typeof event !== "object") return null;
 	const e = event as Record<string, unknown>;
@@ -240,7 +237,7 @@ export function syncEarlyReturnNote(run: RunRecord): string {
 
 /** Note appended to a sync-parallel early return. */
 export function syncParallelEarlyReturnNote(groupId: string, queued: number, runs: readonly RunRecord[]): string {
-	if (!runs.some((r) => r.status === "running" || r.status === "waiting_reply")) return "";
+	if (!runs.some(isActive)) return "";
 	const reason = runs.some((r) => r.status === "waiting_reply")
 		? "a child is waiting for your reply (reply with subagent_manage)"
 		: "of a suspected stall";
@@ -290,7 +287,7 @@ export function assistantFailure(message: unknown): string | undefined {
 }
 
 export async function defaultChildSessionFactory(input: ChildSessionFactoryInput): ReturnType<ChildSessionFactory> {
-	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta, onToolEvent, onProgress } = input;
+	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta, onProgress } = input;
 	const agentDir = getAgentDir();
 	const loadExtensions = needsExtensionTools(agent.tools);
 
@@ -340,35 +337,15 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 
 	let lastAssistantText = "";
 	let lastFailure: string | undefined; // from the latest assistant message, so a successful retry clears it
-	const summarizeToolArgs = (args: unknown): string | undefined => {
-		if (!args || typeof args !== "object") return undefined;
-		const rec = args as Record<string, unknown>;
-		for (const key of ["path", "file", "command", "pattern", "query", "url", "message"]) {
-			if (typeof rec[key] === "string" && rec[key]) {
-				return rec[key].replace(/\s+/g, " ").slice(0, 60);
-			}
-		}
-		return undefined;
-	};
 	const unsubscribe = session.subscribe((event) => {
 		try {
-			const e = event as unknown as Record<string, unknown>;
-			const type = typeof e.type === "string" ? e.type : "";
-			// Legacy tool/text callbacks (kept for compat; manager uses onProgress when present)
-			if (!onProgress && type === "tool_execution_start" && typeof e.toolName === "string") {
-				onToolEvent?.({ type: "start", toolName: e.toolName, detail: summarizeToolArgs(e.args) });
-			} else if (!onProgress && type === "tool_execution_end" && typeof e.toolName === "string") {
-				onToolEvent?.({ type: "end", toolName: e.toolName });
-		} else if (type === "message_update") {
-				const ae = (event as unknown as { assistantMessageEvent?: { type?: string; delta?: string } }).assistantMessageEvent;
-				if (ae && ae.type === "text_delta" && typeof ae.delta === "string") onTextDelta(ae.delta);
+			if (event.type === "message_update") {
+				const ae = event.assistantMessageEvent;
+				if (ae.type === "text_delta") onTextDelta(ae.delta);
+			} else if (event.type === "message_end" && event.message.role === "assistant") {
+				lastAssistantText = extractAssistantText([event.message]) || lastAssistantText;
+				lastFailure = assistantFailure(event.message);
 			}
-			if (type === "message_end" && (event as unknown as { message?: { role?: string } }).message?.role === "assistant") {
-				const txt = extractAssistantText([(event as unknown as { message: never }).message]);
-				if (txt) lastAssistantText = txt;
-				lastFailure = assistantFailure((event as unknown as { message: unknown }).message);
-			}
-			if (!onProgress) return;
 			const mapped = mapSessionEventToProgress(event, lastAssistantText);
 			if (mapped) onProgress(mapped);
 		} catch {
@@ -395,15 +372,30 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 	};
 }
 
+interface Deferred { promise: Promise<void>; resolve: () => void }
+
+function signalFor(signals: Map<string, Deferred>, runId: string): Deferred {
+	let signal = signals.get(runId);
+	if (!signal) {
+		let resolve!: () => void;
+		const promise = new Promise<void>((res) => { resolve = res; });
+		signal = { promise, resolve };
+		signals.set(runId, signal);
+	}
+	return signal;
+}
+
 export class SubagentManager {
 	private readonly runs = new Map<string, RunRecord>();
 	private readonly factory: ChildSessionFactory;
 	private readonly callbacks: RunnerCallbacks;
 	private readonly agentDir?: string;
 	private watchdogHooks?: WatchdogHooks;
-	private stallDeferreds = new Map<string, { promise: Promise<string>; resolve: (v: string) => void }>();
-	private stallListeners = new Set<(run: RunRecord) => void>();
-	private zombieDeferreds = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+	/** Per run: resolved when a sync caller must stop waiting for it although it has not finished. */
+	private detachSignals = new Map<string, Deferred>();
+	private detachListeners = new Set<(run: RunRecord) => void>();
+	/** Per run: resolved when it becomes a zombie, whose donePromise may never settle. */
+	private zombieSignals = new Map<string, Deferred>();
 	/** Unfinished parallel groups; `cancelled` keeps queued tasks from launching after a group stop / stopAll. */
 	private groups = new Map<string, { cancelled: boolean; queued: number }>();
 
@@ -413,64 +405,32 @@ export class SubagentManager {
 		this.agentDir = options?.agentDir;
 	}
 
-	/** M3: stop bound is read per stop from settings (even when the watchdog is disabled). */
+	/** Read per stop, so it applies even when the watchdog is disabled. The loader clamps it. */
 	private resolveStopTimeoutMs(): number {
-		try {
-			const v = loadWatchdogConfig(this.agentDir).stopTimeoutMs;
-			// S3: loader already clamps to STOP_TIMEOUT_MIN_MS..STOP_TIMEOUT_MAX_MS; same bounds defensively.
-			return Math.round(Math.min(STOP_TIMEOUT_MAX_MS, Math.max(STOP_TIMEOUT_MIN_MS, Number.isFinite(v) ? v : 10000)));
-		} catch {
-			return 10000;
-		}
+		return loadWatchdogConfig(this.agentDir).stopTimeoutMs;
 	}
-
-	getAgentDirPath(): string | undefined { return this.agentDir; }
 
 	attachWatchdog(hooks: WatchdogHooks): void { this.watchdogHooks = hooks; }
-	setWatchdogHooks(hooks: WatchdogHooks): void { this.watchdogHooks = hooks; }
 
-	private hooksStarted(): void { try { this.watchdogHooks?.ensureStarted(); this.callbacks.onRunStarted?.(); } catch {} }
-	private hooksEnded(): void { try { this.watchdogHooks?.maybeStop(); this.callbacks.onRunEnded?.(); } catch {} }
-
-	/** Ensure a stall deferred exists for a run (sync waits). */
-	armStallSignal(run: RunRecord): Promise<string> {
-		let d = this.stallDeferreds.get(run.id);
-		if (!d) {
-			let resolve!: (v: string) => void;
-			const promise = new Promise<string>((res) => { resolve = res; });
-			d = { promise, resolve };
-			this.stallDeferreds.set(run.id, d);
-		}
-		return d.promise;
+	private onDetach(fn: (run: RunRecord) => void): () => void {
+		this.detachListeners.add(fn);
+		return () => { this.detachListeners.delete(fn); };
 	}
-	getStallPromise(run: RunRecord): Promise<string> | undefined { return this.stallDeferreds.get(run.id)?.promise; }
-	addStallListener(fn: (run: RunRecord) => void): () => void { this.stallListeners.add(fn); return () => { this.stallListeners.delete(fn); }; }
 
-	triggerStall(run: RunRecord, report: string): void {
-		run.stalledReport = report;
+	/** Let a blocked sync caller return while the run is unfinished (stall, question, or zombie). `stallReport` is shown until the next progress. */
+	detachFromParent(run: RunRecord, stallReport?: string): void {
+		run.stalledReport = stallReport;
 		run.async = true;
 		run.parentBlocked = false;
-		const d = this.stallDeferreds.get(run.id);
-		if (d) d.resolve(report);
+		signalFor(this.detachSignals, run.id).resolve();
 		this.notifyChange();
-		for (const fn of [...this.stallListeners]) { try { fn(run); } catch {} }
+		for (const fn of [...this.detachListeners]) fn(run);
 	}
 
-	private zombieSignal(run: RunRecord): { promise: Promise<void>; resolve: () => void } {
-		let d = this.zombieDeferreds.get(run.id);
-		if (!d) {
-			let resolve!: () => void;
-			const promise = new Promise<void>((res) => { resolve = res; });
-			d = { promise, resolve };
-			this.zombieDeferreds.set(run.id, d);
-		}
-		return d;
-	}
-
-	/** Resolves when the run finishes or is marked zombie (a zombie's donePromise may never settle). */
+	/** Resolves when the run finishes or becomes a zombie. */
 	private async waitSettled(run: RunRecord): Promise<void> {
 		if (run.zombie) return;
-		await Promise.race([run.donePromise, this.zombieSignal(run).promise]);
+		await Promise.race([run.donePromise, signalFor(this.zombieSignals, run.id).promise]);
 	}
 
 	private sendBatchWake(groupId: string, runs: readonly RunRecord[], cancelled: number): void {
@@ -481,27 +441,22 @@ export class SubagentManager {
 		);
 	}
 
-	/** A stall report describes a quiet run; any new progress makes it stale. Zombie/question reports are kept. */
-	private clearStaleStall(run: RunRecord): void {
-		if (run.status === "running") run.stalledReport = undefined;
-	}
-
 	bumpProgress(run: RunRecord, now = Date.now()): void {
-		this.clearStaleStall(run);
+		run.stalledReport = undefined; // it described a quiet run
 		if (!run.progress) run.progress = makeRunProgress(now);
 		run.progress.lastProgressAt = now;
 		run.progress.progressSeq += 1;
 	}
 
 	applyProgress(run: RunRecord, ev: ProgressEvent, now = Date.now()): void {
-		this.clearStaleStall(run);
+		run.stalledReport = undefined; // it described a quiet run
 		if (!run.progress) run.progress = makeRunProgress(now);
 		const p = run.progress;
 		p.lastProgressAt = now;
 		p.progressSeq += 1;
 		const type = ev.type;
 		let phase: ProgressPhase | undefined;
-		const toolName = (ev.toolName ?? ev.name ?? "") as string;
+		const toolName = ev.toolName || "tool";
 		switch (type) {
 			case "agent_start": case "turn_start": case "message_start":
 				phase = p.inFlight.size > 0 ? "tool" : "llm"; break;
@@ -526,9 +481,9 @@ export class SubagentManager {
 				phase = p.inFlight.size > 0 ? "tool" : "idle"; break;
 			case "tool_execution_start": {
 				phase = "tool";
-				const id = ev.toolCallId ?? toolName ?? `tool-${p.progressSeq}`;
+				const id = ev.toolCallId ?? toolName;
 				const argsFull = stringifyArgs(ev.args);
-				const entry: InFlightTool = { toolCallId: String(id), name: toolName || "tool", argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
+				const entry: InFlightTool = { toolCallId: id, name: toolName, argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
 				p.inFlight.set(entry.toolCallId, entry);
 				run.toolCalls += 1;
 				run.lastActivity = entry.argsExcerpt ? `${entry.name} ${entry.argsExcerpt}` : entry.name;
@@ -537,11 +492,11 @@ export class SubagentManager {
 			}
 			case "tool_execution_update": {
 				phase = "tool";
-				const id = String(ev.toolCallId ?? toolName ?? "");
+				const id = ev.toolCallId ?? toolName;
 				let entry = p.inFlight.get(id);
 				if (!entry) {
 					const argsFull = stringifyArgs(ev.args);
-					entry = { toolCallId: id, name: toolName || "tool", argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
+					entry = { toolCallId: id, name: toolName, argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
 					p.inFlight.set(id, entry);
 				} else {
 					if (ev.args !== undefined) { entry.argsFull = stringifyArgs(ev.args); entry.argsExcerpt = summarizeArgs60(entry.argsFull); }
@@ -555,11 +510,11 @@ export class SubagentManager {
 				break;
 			}
 			case "tool_execution_end": {
-				const id = String(ev.toolCallId ?? toolName ?? "");
+				const id = ev.toolCallId ?? toolName;
 				const entry = p.inFlight.get(id);
 				p.inFlight.delete(id);
 				const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : entry ? now - entry.startedAt : 0;
-				p.history.push({ name: entry?.name ?? toolName ?? "tool", argsExcerpt: entry?.argsExcerpt ?? summarizeArgs60(entry?.argsFull ?? ""), durationMs, isError: ev.isError === true });
+				p.history.push({ name: entry?.name ?? toolName, argsExcerpt: entry?.argsExcerpt ?? "", durationMs, isError: ev.isError === true });
 				if (p.history.length > 8) p.history = p.history.slice(-8);
 				phase = p.inFlight.size > 0 ? "tool" : "idle";
 				break;
@@ -579,15 +534,9 @@ export class SubagentManager {
 				phase = "compaction"; break;
 			case "compaction_end":
 				phase = "idle"; p.quietUntil = undefined; break;
-			default:
-				phase = p.inFlight.size > 0 ? "tool" : p.phase === "retry_backoff" || p.phase === "compaction" ? p.phase : "llm";
-				break;
 		}
 		if (phase) p.phase = phase;
-		if (phase !== "retry_backoff" && type !== "auto_retry_start") {
-			// stale quietUntil from a finished backoff/compaction is cleared above where relevant; keep retry quietUntil only
-			if (type === "message_update" || type === "tool_execution_start" || type === "tool_execution_update") p.quietUntil = undefined;
-		}
+		if (type === "message_update" || type === "tool_execution_start" || type === "tool_execution_update") p.quietUntil = undefined;
 		// Derived display: most recent in-flight tool
 		if (p.inFlight.size > 0) {
 			let latest: InFlightTool | undefined;
@@ -607,14 +556,6 @@ export class SubagentManager {
 		return [...this.runs.values()].sort((a, b) => b.startedAt - a.startedAt);
 	}
 
-	activeCount(): number {
-		let n = 0;
-		for (const r of this.runs.values()) {
-			if (r.status === "running" || r.status === "waiting_reply") n++;
-		}
-		return n;
-	}
-
 	resolveRun(idOrPrefix: string): RunRecord | undefined {
 		const q = idOrPrefix.trim();
 		if (!q) return undefined;
@@ -628,7 +569,7 @@ export class SubagentManager {
 		this.callbacks.onStateChange?.();
 	}
 
-	private buildContactSupervisorTool(run: RunRecord, gen?: number): ToolDefinition {
+	private buildContactSupervisorTool(run: RunRecord, gen: number): ToolDefinition {
 		return {
 			name: "contact_supervisor",
 			label: "Contact Supervisor",
@@ -638,8 +579,8 @@ export class SubagentManager {
 				message: Type.String({ minLength: 1, description: "Question or progress update for the coordinator." }),
 			}),
 			execute: async (_toolCallId, rawParams, signal) => {
-				// M1: a stale generation's session must not mutate the current run record.
-				if (gen !== undefined && (run.generation ?? 0) !== gen) {
+				// A session from before a resume must not mutate the current run record.
+				if ((run.generation ?? 0) !== gen) {
 					return { content: [{ type: "text", text: "Stale session generation; ignored." }], details: { stale: true } };
 				}
 				const params = rawParams as { reason?: string; message?: string };
@@ -675,7 +616,6 @@ export class SubagentManager {
 						resolve: (ans) => {
 							signal?.removeEventListener("abort", onAbort);
 							run.pendingQuestion = undefined;
-							run.stalledReport = undefined; // S2: the waiting-for-reply stall text is stale once answered
 							this.bumpProgress(run);
 							run.status = "running";
 							this.notifyChange();
@@ -689,10 +629,8 @@ export class SubagentManager {
 					};
 					this.notifyChange();
 					if (run.parentBlocked) {
-						// S1: a sync parent is blocked in the tool call and cannot receive the
-						// question followUp — return early via the stall path with the question.
-						const report = `<subagent-stalled id="${run.id}" agent="${run.agent}">\nRun ${run.id} (${run.agent}) is waiting for a reply; the sync call returned early and the child keeps running.\nQuestion: ${question}\nReply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })\n</subagent-stalled>`;
-						try { this.triggerStall(run, report); } catch {}
+						// The blocked parent cannot receive a wake: return its call early; the result shows the question.
+						this.detachFromParent(run);
 					} else {
 						this.callbacks.onWake?.(
 							`<subagent-question id="${run.id}" agent="${run.agent}" label="${run.label}">\n${question}\n\nReply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })\n</subagent-question>`,
@@ -767,14 +705,9 @@ export class SubagentManager {
 
 	/** Block a sync caller until the run ends, stalls/asks (then it is detached), or the call is aborted. */
 	private async waitSync(run: RunRecord, signal: AbortSignal | undefined): Promise<void> {
-		const stall = this.armStallSignal(run);
 		const release = this.stopOnAbort(signal, run.id);
-		const raced = await Promise.race([
-			run.donePromise!.then(() => "done" as const),
-			stall.then(() => "stall" as const),
-		]);
+		await Promise.race([run.donePromise, signalFor(this.detachSignals, run.id).promise]);
 		release();
-		if (raced === "stall") { run.async = true; run.parentBlocked = false; }
 	}
 
 	async launchSingle(
@@ -828,7 +761,7 @@ export class SubagentManager {
 		this.runs.set(id, run);
 		appendLogBounded(logFile, `# subagent ${id} (${agent.name}) cwd=${effectiveCwd}\n# task: ${input.task}\n\n`);
 		this.notifyChange();
-		this.hooksStarted();
+		this.watchdogHooks?.ensureStarted();
 
 		const execPromise = this.executeRun(run, agent, false, input.task, parentCtx, input.suppressWake ?? false);
 		run.donePromise = execPromise;
@@ -847,12 +780,10 @@ export class SubagentManager {
 	): Promise<RunRecord> {
 		const run = this.resolveRun(idOrPrefix);
 		if (!run) throw new Error(`Unknown run ID "${idOrPrefix}".`);
-		if (run.status === "running" || run.status === "waiting_reply") {
+		if (isActive(run)) {
 			throw new Error(`Run ${run.id} is still ${run.status}; use steer or reply instead of resume.`);
 		}
-		// Q-B/M1: refuse to resume a zombie whose old executeRun has not finished.
-		// endedAt stays unset until then, including when session creation itself hung.
-		if (run.zombie && run.endedAt === undefined) {
+		if (isUnwinding(run)) {
 			throw new Error(`Run ${run.id} is still unwinding a hung tool; launch a fresh run instead`);
 		}
 		if (!run.sessionFile || !fs.existsSync(run.sessionFile)) {
@@ -881,10 +812,10 @@ export class SubagentManager {
 		appendLogBounded(run.logFile, `\n\n# resume: ${message}\n\n`);
 		this.notifyChange();
 
-		// fresh stall/zombie deferreds for this generation
-		this.stallDeferreds.delete(run.id);
-		this.zombieDeferreds.delete(run.id);
-		this.hooksStarted();
+		// fresh signals for this generation
+		this.detachSignals.delete(run.id);
+		this.zombieSignals.delete(run.id);
+		this.watchdogHooks?.ensureStarted();
 		const execPromise = this.executeRun(run, agent, true, message, parentCtx, false);
 		run.donePromise = execPromise;
 
@@ -900,8 +831,7 @@ export class SubagentManager {
 		parentCtx: ExtensionContext | undefined,
 		suppressWake: boolean,
 	): Promise<RunRecord> {
-		// M1 generation guard: captures this generation; a stale (previous) executeRun
-		// finishing late must not mutate the current generation's record/session.
+		// Each resume bumps the generation. If an older executeRun finishes late, it must not touch the record.
 		const gen = run.generation ?? 0;
 		const isCurrent = () => (run.generation ?? 0) === gen;
 		const isStopped = () => run.status === "stopped";
@@ -916,39 +846,11 @@ export class SubagentManager {
 				parentCtx,
 				contactSupervisorTool: this.buildContactSupervisorTool(run, gen),
 				onTextDelta: (delta) => { if (isCurrent()) appendLogBounded(run.logFile, delta); },
-				onToolEvent: (ev) => {
-					if (!isCurrent()) return;
-					if (ev.type === "start") {
-						run.toolCalls += 1;
-						run.currentTool = ev.detail ? `${ev.toolName} ${ev.detail}` : ev.toolName;
-						run.lastActivity = run.currentTool;
-						appendLogBounded(run.logFile, `\n[tool] ${run.currentTool}\n`);
-					} else {
-						run.currentTool = undefined;
-					}
-					this.bumpProgress(run);
-					this.notifyChange();
-				},
 				onProgress: (ev) => {
 					if (!isCurrent()) return;
 					// session.abort() is a no-op during prompt preflight; abort again once the agent loop starts.
 					if (ev.type === "agent_start" && isStopped()) {
 						void handle?.abort().catch(() => {});
-					}
-					// Legacy simple events from custom factories that only call onToolEvent-style shapes
-					if ((ev.type === "start" || ev.type === "end") && !ev.toolCallId) {
-						if (ev.type === "start") {
-							run.toolCalls += 1;
-							run.currentTool = ev.toolName;
-							run.lastActivity = ev.toolName;
-							appendLogBounded(run.logFile, `\n[tool] ${ev.toolName}\n`);
-							this.bumpProgress(run);
-						} else {
-							run.currentTool = undefined;
-							this.bumpProgress(run);
-						}
-						this.notifyChange();
-						return;
 					}
 					this.applyProgress(run, ev);
 				},
@@ -961,7 +863,7 @@ export class SubagentManager {
 
 			await handle.prompt(promptText);
 
-			if (isCurrent() && run.status !== "stopped" && !run.zombie) {
+			if (isCurrent() && !isStopped()) {
 				const failure = created.getFailure?.();
 				run.output = (failure ? failure.partialText : created.getFinalText()).trim();
 				run.status = failure ? "failed" : "completed";
@@ -971,14 +873,12 @@ export class SubagentManager {
 				}
 			}
 		} catch (err) {
-			if (isCurrent() && run.status !== "stopped" && !run.zombie) {
+			if (isCurrent() && !isStopped()) {
 				run.status = "failed";
 				run.error = err instanceof Error ? err.message : String(err);
 				appendLogBounded(run.logFile, `\n[error] ${run.error}\n`);
 			}
 		} finally {
-			// The old handle is always disposed; every record mutation is a no-op
-			// for a stale generation (M1).
 			try {
 				handle?.dispose();
 			} catch {
@@ -988,7 +888,7 @@ export class SubagentManager {
 				run.endedAt = Date.now();
 				run.session = undefined;
 				run.currentTool = undefined;
-				run.stalledReport = undefined; // M4(c): never embed a stale stall block later
+				run.stalledReport = undefined;
 				if (run.pendingQuestion) {
 					run.pendingQuestion.reject(new Error(`Run ${run.id} ended (${run.status}).`));
 					run.pendingQuestion = undefined;
@@ -997,7 +897,7 @@ export class SubagentManager {
 					run.worktreeSummary = summarizeWorktree(run.worktree);
 				}
 				this.notifyChange();
-				this.hooksEnded();
+				this.watchdogHooks?.maybeStop();
 
 				if (run.async && !suppressWake && !run.zombie) {
 					this.callbacks.onWake?.(this.formatWakeMessage(run), {
@@ -1040,7 +940,7 @@ export class SubagentManager {
 					const t = tasks[idx]!;
 					const r = await this.launchMember(t, groupId, parentCtx, baseCwd);
 					runs[idx] = r;
-					if (!isAsync && !detached) { r.parentBlocked = true; this.armStallSignal(r); }
+					if (!detached) r.parentBlocked = true;
 					await this.waitSettled(r);
 				}
 			});
@@ -1084,15 +984,15 @@ export class SubagentManager {
 
 		const runAllPromise = runAll();
 		let removeListener: (() => void) | undefined;
-		const stallPromise = new Promise<RunRecord>((resolve) => {
-			removeListener = this.addStallListener((run) => {
+		const detachPromise = new Promise<RunRecord>((resolve) => {
+			removeListener = this.onDetach((run) => {
 				if (run.groupId === groupId) resolve(run);
 			});
 		});
 		const release = this.stopOnAbort(signal, groupId);
 		const raced = await Promise.race([
 			runAllPromise.then(() => null as RunRecord | null),
-			stallPromise,
+			detachPromise,
 		]);
 		removeListener?.();
 		release();
@@ -1101,7 +1001,7 @@ export class SubagentManager {
 			for (const r of runs) { if (r) { r.async = true; r.parentBlocked = false; } }
 			const launched = runs.filter(Boolean);
 			const queued = group.cancelled ? 0 : group.queued;
-			const pending = queued > 0 || launched.some((r) => r.status === "running" || r.status === "waiting_reply");
+			const pending = queued > 0 || launched.some(isActive);
 			// Nothing left to wait for (e.g. the last member became a zombie): this result is final, no batch wake.
 			if (pending) void runAllPromise.then(() => this.sendBatchWake(groupId, runs, cancelledCount())).catch(() => {});
 			return { groupId, runs: launched, queued, cancelled: cancelledCount() };
@@ -1153,15 +1053,16 @@ export class SubagentManager {
 		}
 		const run = this.resolveRun(idOrPrefix);
 		if (!run) throw new Error(`Unknown run ID "${idOrPrefix}".`);
-		if (run.status !== "running" && run.status !== "waiting_reply") {
+		if (!isActive(run)) {
 			return `Run ${run.id} already ${run.status}.`;
 		}
 		run.status = "stopped";
+		run.stalledReport = undefined;
 		if (run.pendingQuestion) {
 			run.pendingQuestion.reject(new Error("Stopped by coordinator."));
 			run.pendingQuestion = undefined;
 		}
-		const stopTimeoutMs = this.resolveStopTimeoutMs(); // M3: read per stop, even when watchdog disabled
+		const stopTimeoutMs = this.resolveStopTimeoutMs();
 		let timedOut = false;
 		try {
 			// No session yet: it is still being created. executeRun skips the prompt once creation returns, so wait for that.
@@ -1181,19 +1082,9 @@ export class SubagentManager {
 		this.notifyChange();
 		if (timedOut) {
 			run.zombie = true;
-			this.zombieSignal(run).resolve(); // frees the parallel slot held by this run
-			const secs = stopTimeoutMs >= 1000 ? `${Math.round(stopTimeoutMs / 1000)}s` : `${stopTimeoutMs}ms`;
-			// MF1: a sync parent waiting on this run (single/resume deferred or sync-parallel
-			// listener) would otherwise wait forever on an executeRun that never settles.
-			try {
-				this.triggerStall(
-					run,
-					`<subagent-stalled id="${run.id}" agent="${run.agent}">\nRun ${run.id} (${run.agent}) stopped; tool did not acknowledge abort after ${secs} (zombie).\n</subagent-stalled>`,
-				);
-			} catch {
-				// never let stall delivery break stop
-			}
-			this.notifyChange();
+			signalFor(this.zombieSignals, run.id).resolve(); // frees the parallel slot held by this run
+			const secs = `${Math.round(stopTimeoutMs / 1000)}s`;
+			this.detachFromParent(run); // executeRun may never settle, so release a waiting sync parent here
 			return `abort requested; tool did not acknowledge after ${secs}; run marked stopped (zombie)`;
 		}
 		return `Stopped ${run.id} (${run.agent}).`;
@@ -1201,7 +1092,7 @@ export class SubagentManager {
 
 	async stopAll(): Promise<void> {
 		for (const g of this.groups.values()) g.cancelled = true;
-		const active = [...this.runs.values()].filter((r) => r.status === "running" || r.status === "waiting_reply");
+		const active = [...this.runs.values()].filter(isActive);
 		await Promise.all(active.map((r) => this.stopRun(r.id)));
 	}
 
@@ -1209,10 +1100,10 @@ export class SubagentManager {
 		const run = this.resolveRun(idOrPrefix);
 		if (!run) throw new Error(`Unknown run ID "${idOrPrefix}".`);
 		if (!run.worktree) return `Run ${run.id} has no worktree.`;
-		if (run.status === "running" || run.status === "waiting_reply") {
+		if (isActive(run)) {
 			throw new Error(`Run ${run.id} is still ${run.status}; stop it before cleaning up its worktree.`);
 		}
-		if (run.endedAt === undefined) {
+		if (isUnwinding(run)) {
 			throw new Error(`Run ${run.id} is stopped but its tool has not exited and may still write to ${run.worktree.path}; retry cleanup once status shows it exited.`);
 		}
 		return cleanupWorktree(run.worktree, deleteBranch);
@@ -1234,12 +1125,11 @@ export class SubagentManager {
 		}
 		if (run.error) lines.push(`Error: ${run.error}`);
 		if (run.zombie) {
-			lines.push(run.endedAt === undefined
+			lines.push(isUnwinding(run)
 				? "zombie: abort requested but tool did not acknowledge; run marked stopped"
 				: "zombie: hung tool has since exited; resume and cleanup are available");
 		}
-		// M4(c): only show a (fresh) stall block while still running; it is also cleared in executeRun's finally.
-		if (run.stalledReport && run.status === "running") lines.push(run.stalledReport);
+		if (run.stalledReport) lines.push(run.stalledReport);
 		if (run.status === "running" && run.progress) {
 			const now = Date.now();
 			const p = run.progress;

@@ -85,7 +85,6 @@ export interface WatchdogRunState {
 	nextCheckAt: number;
 	inFlight: boolean;
 	unknownCount: number;
-	notifiedUnavailable?: boolean;
 }
 
 export type SyncStallAction = "return" | "notify";
@@ -110,7 +109,6 @@ export interface ProgressEvent {
 	type: string;
 	toolCallId?: string;
 	toolName?: string;
-	name?: string;
 	args?: unknown;
 	partialResult?: unknown;
 	result?: unknown;

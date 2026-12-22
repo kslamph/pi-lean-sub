@@ -146,8 +146,8 @@ function readSettingsFile(settingsPath: string): Record<string, unknown> {
 }
 
 /** Bounded-stop wait range (ms) for `subagents.watchdog.stopTimeoutMs`. */
-export const STOP_TIMEOUT_MIN_MS = 1000;
-export const STOP_TIMEOUT_MAX_MS = 60000;
+const STOP_TIMEOUT_MIN_MS = 1000;
+const STOP_TIMEOUT_MAX_MS = 60000;
 
 function clampNum(value: unknown, fallback: number, min: number, max: number): number {
 	const n = typeof value === "number" && Number.isFinite(value) ? value : fallback;

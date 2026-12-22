@@ -9,7 +9,7 @@ import { formatWatchdogSettingsRows, openModelConfigTui, openWatchdogConfigTui }
 import { registerLeanSubagents } from "../src/index.ts";
 import { assistantFailure, mapSessionEventToProgress, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "../src/runner.ts";
 import type { WatchdogConfig } from "../src/types.ts";
-import { formatWatchdogState, Watchdog } from "../src/watchdog.ts";
+import { formatWatchdogState, Watchdog, type WatchdogRegistry } from "../src/watchdog.ts";
 
 function makeTempDir(prefix: string): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -92,14 +92,14 @@ interface Setup {
 
 function makeSetup(args: {
 	completeFn?: (packet: { evidence: string; run: import("../src/types.ts").RunRecord }) => Promise<unknown>;
-	getRegistry?: () => unknown;
+	getRegistry?: () => Partial<WatchdogRegistry>;
 	config?: WatchdogConfig;
 	abortNever?: boolean;
 	stopTimeoutMs?: number;
 	behavior?: (input: Parameters<ChildSessionFactory>[0], text: string) => Promise<string>;
 }): Setup {
 	const cwd = makeTempDir("pi-lean-sub-wd-");
-	// M3: stopTimeoutMs is read from <agentDir>/settings.json per stop (min clamp 1000).
+	// stopTimeoutMs is read from <agentDir>/settings.json per stop (min clamp 1000).
 	fs.writeFileSync(path.join(cwd, "settings.json"), JSON.stringify({ subagents: { watchdog: { model: "cpa/test-model", stopTimeoutMs: args.stopTimeoutMs ?? 1000 } } }));
 	const wakes: string[] = [];
 	const notifies: string[] = [];
@@ -110,7 +110,7 @@ function makeSetup(args: {
 	const wd = new Watchdog(mgr, {
 		getConfig: () => config,
 		completeFn: args.completeFn ? (packet) => args.completeFn!(packet) : undefined,
-		getRegistry: args.getRegistry,
+		getRegistry: args.getRegistry as (() => WatchdogRegistry) | undefined,
 		onWake: (m) => { wakes.push(m); },
 		notify: (m) => { notifies.push(m); },
 	});
@@ -124,7 +124,7 @@ describe("watchdog config loader", () => {
 		const tmp = makeTempDir("pi-lean-sub-wdcfg-");
 		let c = loadWatchdogConfig(tmp);
 		assert.equal(c.enabled, false);
-		assert.equal(c.stopTimeoutMs, 10000); // M3: readable/defaulted even when watchdog disabled
+		assert.equal(c.stopTimeoutMs, 10000); // readable/defaulted even when watchdog disabled
 		assert.equal(c.toolIdleMs, 300000);
 		assert.equal(c.llmIdleMs, 600000);
 		assert.equal(c.syncStallAction, "return");
@@ -139,7 +139,7 @@ describe("watchdog config loader", () => {
 		assert.equal(c.maxReportsPerEpisode, 10);
 		assert.equal(c.syncStallAction, "notify");
 		assert.equal(c.stopTimeoutMs, 10000); // default when unset
-		// S3: one stopTimeoutMs range, 1000..60000 ms, applied in the loader.
+		// one stopTimeoutMs range, 1000..60000 ms, applied in the loader.
 		fs.writeFileSync(path.join(tmp, "settings.json"), JSON.stringify({ subagents: { watchdog: { stopTimeoutMs: 999999 } } }));
 		assert.equal(loadWatchdogConfig(tmp).stopTimeoutMs, 60000);
 		fs.writeFileSync(path.join(tmp, "settings.json"), JSON.stringify({ subagents: { watchdog: { stopTimeoutMs: 5 } } }));
@@ -266,7 +266,7 @@ describe("watchdog sweep", () => {
 		const quiet = run.progress!.quietUntil!;
 		await s.wd.sweep(quiet - 1);
 		assert.equal(calls, 0);
-		// S2: no check at quiet+1; a check is only possible after quietUntil + llmIdleMs.
+		// no check at quiet+1; a check is only possible after quietUntil + llmIdleMs.
 		await s.wd.sweep(quiet + 1);
 		assert.equal(calls, 0);
 		await s.wd.sweep(quiet + 120000);
@@ -317,7 +317,7 @@ describe("watchdog sweep", () => {
 		assert.equal(s.notifies.length, 0); // not yet: needs 2 consecutive failed checks
 		await s.wd.sweep(T0 + 60001 + 30000);
 		assert.equal(calls, 4); // 2nd failed check (2 attempts)
-		assert.equal(s.wakes.length, 0); // NO raw-evidence wake (Q-A)
+		assert.equal(s.wakes.length, 0); // NO raw-evidence wake
 		assert.equal(s.notifies.length, 1);
 		assert.match(s.notifies[0]!, /Watchdog paused/);
 		await s.wd.sweep(T0 + 60001 + 30000 + 299000);
@@ -387,7 +387,7 @@ describe("watchdog sweep", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("parsed verdict:unknown is NOT a failure: recheck at toolIdle/2, 2nd unknown reports (Q-A)", async () => {
+	it("parsed verdict:unknown is NOT a failure: recheck at toolIdle/2, 2nd unknown reports", async () => {
 		let calls = 0;
 		const s = makeSetup({ completeFn: async () => { calls++; return JSON.stringify({ verdict: "unknown", evidence: "cannot tell" }); } });
 		const run = await s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: true }, undefined, s.cwd);
@@ -409,11 +409,11 @@ describe("watchdog sweep", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("model resolution failure: notify once + disable until fingerprint changes, no calls/wakes (Q-A)", async () => {
+	it("model resolution failure: notify once + disable until fingerprint changes, no calls/wakes", async () => {
 		let findCalls = 0;
 		let streamCalls = 0;
 		const fakeRegistry = {
-			find: () => { findCalls++; return null; },
+			find: () => { findCalls++; return undefined; },
 			streamSimple: () => { streamCalls++; throw new Error("must not be called"); },
 		};
 		const s = makeSetup({ getRegistry: () => fakeRegistry });
@@ -427,7 +427,7 @@ describe("watchdog sweep", () => {
 		assert.equal(s.wakes.length, 0);
 		assert.equal(s.notifies.length, 1);
 		assert.match(s.notifies[0]!, /Watchdog disabled.*unknown watchdog model/);
-		// S4: state surfaces the disable reason.
+		// state surfaces the disable reason.
 		assert.match(formatWatchdogState(s.wd.getState()), /^watchdog: disabled \(cpa\/test-model: cannot resolve model: unknown watchdog model/);
 		await s.wd.sweep(T0 + 60001 + 999999);
 		assert.equal(findCalls, 1); // still disabled for this fingerprint
@@ -500,10 +500,10 @@ describe("watchdog sweep", () => {
 	});
 });
 
-describe("defaultComplete (fake registry, M2)", () => {
+describe("defaultComplete (fake registry)", () => {
 	function makeWd(fakeRegistry: Record<string, unknown>) {
-		const stubMgr = { listRuns: () => [], triggerStall: () => {}, getAgentDirPath: () => undefined };
-		return new Watchdog(stubMgr as never, { getRegistry: () => fakeRegistry, getConfig: () => cfg() });
+		const stubMgr = { listRuns: () => [], detachFromParent: () => {} };
+		return new Watchdog(stubMgr as never, { getRegistry: () => ({ hasConfiguredAuth: () => true, ...fakeRegistry }) as never, getConfig: () => cfg() });
 	}
 	function packet(over: Record<string, unknown> = {}) {
 		return {
@@ -517,7 +517,7 @@ describe("defaultComplete (fake registry, M2)", () => {
 		const model = { provider: "cpa", id: "test-model" };
 		const fake = {
 			find: (p: string, id: string) => { findArgs.push(p, id); return model; },
-			hasConfiguredAuth: (p: string) => { findArgs.push(`auth:${p}`); return true; },
+			hasConfiguredAuth: (m: { provider: string }) => { findArgs.push(`auth:${m.provider}`); return true; },
 			streamSimple: (m: unknown, ctx: Record<string, unknown>, opts: Record<string, unknown>) => {
 				captured = { model: m, ctx, opts };
 				return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ verdict: "legit" }) }] }) };
@@ -531,7 +531,7 @@ describe("defaultComplete (fake registry, M2)", () => {
 		assert.equal(captured!.opts.reasoning, "low");
 		assert.equal(captured!.opts.maxRetries, 0);
 		assert.equal(captured!.opts.timeoutMs, 12345);
-		assert.equal("maxTokens" in captured!.opts, false); // M2: omitted when reasoning enabled
+		assert.equal("maxTokens" in captured!.opts, false); // omitted when reasoning enabled
 		assert.ok(captured!.opts.signal instanceof AbortSignal);
 		const messages = captured!.ctx.messages as Array<Record<string, unknown>>;
 		assert.equal(messages[0]!.role, "user");
@@ -582,7 +582,7 @@ describe("defaultComplete (fake registry, M2)", () => {
 	});
 });
 
-describe("mapSessionEventToProgress (1.10.0-shaped literals)", () => {
+describe("mapSessionEventToProgress", () => {
 	it("table-tests the session.subscribe -> ProgressEvent mapping", () => {
 		assert.deepEqual(mapSessionEventToProgress({ type: "agent_start" }), { type: "agent_start" });
 		assert.deepEqual(mapSessionEventToProgress({ type: "turn_start" }), { type: "turn_start" });
@@ -648,14 +648,14 @@ describe("sync early return & bounded stop", () => {
 		assert.equal(run.parentBlocked, false);
 		assert.match(run.stalledReport ?? "", /<subagent-stalled/);
 		assert.match(s.mgr.formatCompactResult(run), /sleep infinity/);
-		// M4(a): explicit early-return note while still running.
+		// explicit early-return note while still running.
 		assert.match(syncEarlyReturnNote(run), /returned early due to a suspected stall; the child KEEPS RUNNING in the background/);
 		assert.match(syncEarlyReturnNote(run), /woken on completion\. Do not relaunch a duplicate/);
 		assert.equal(s.wakes.length, 0); // stall returned via tool path, not wake
 		s.release.get("hang-task")?.();
 		await run.donePromise;
 		assert.equal(run.status, "completed");
-		// M4(c): stall block cleared in finally — completion wake must not embed it.
+		// stall block cleared in finally — completion wake must not embed it.
 		assert.equal(run.stalledReport, undefined);
 		assert.doesNotMatch(s.mgr.formatCompactResult(run), /<subagent-stalled/);
 		assert.equal(syncEarlyReturnNote(run), "");
@@ -701,7 +701,7 @@ describe("sync early return & bounded stop", () => {
 
 	it("bounded stop: abort never resolves => zombie text, sweep skips, completion does not flip", async () => {
 		let calls = 0;
-		// M3: settings.json in agentDir carries stopTimeoutMs=1000 (clamp min); stop must honor it (~1s, not 10s).
+		// settings.json in agentDir carries stopTimeoutMs=1000 (clamp min); stop must honor it (~1s, not 10s).
 		const s = makeSetup({ abortNever: true, stopTimeoutMs: 1000, completeFn: async () => { calls++; return hangJson(); } });
 		const run = await s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: true }, undefined, s.cwd);
 		await tick();
@@ -752,7 +752,7 @@ describe("sync early return & bounded stop", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("sync parallel with tasks queued behind maxConc reports queued count; batch wake follows (M4b)", async () => {
+	it("sync parallel with tasks queued behind maxConc reports queued count; batch wake follows", async () => {
 		const prev = process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY;
 		process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY = "1";
 		try {
@@ -790,18 +790,18 @@ describe("sync early return & bounded stop", () => {
 		}
 	});
 
-	it("S1: sync child asking a question returns promptly with the question; reply resumes it", async () => {
+	it("sync child asking a question returns promptly with the question; reply resumes it", async () => {
 		const s = makeSetup({ completeFn: async () => hangJson() });
 		const launch = s.mgr.launchSingle({ agent: "worker", task: "ask-question", async: false }, undefined, s.cwd);
 		const raced = await Promise.race([launch.then(() => "launched" as const), tick(500).then(() => "timeout" as const)]);
 		assert.equal(raced, "launched", "sync call must not hang waiting for a reply the blocked parent cannot send");
 		const run = s.mgr.listRuns()[0]!;
 		assert.equal(run.status, "waiting_reply");
-		assert.match(run.stalledReport ?? "", /Use A or B\?/);
-		assert.match(run.stalledReport ?? "", /subagent_manage\(\{ action: "reply", id: ".*"/);
+		assert.match(s.mgr.formatCompactResult(run), /Use A or B\?/);
+		assert.match(s.mgr.formatCompactResult(run), /subagent_manage\(\{ action: "reply", id: ".*"/);
 		assert.match(run.pendingQuestion?.question ?? "", /Use A or B/);
 		s.mgr.replyRun(run.id, "go with A");
-		// S2: synchronously after the reply (before executeRun's finally can run) the
+		// synchronously after the reply (before executeRun's finally can run) the
 		// waiting-for-reply stall text is already cleared and not rendered while running.
 		assert.equal(run.status, "running");
 		assert.equal(run.stalledReport, undefined);
@@ -813,7 +813,7 @@ describe("sync early return & bounded stop", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("S1 is always-on: sync question returns early with no watchdog model and syncStallAction=notify", async () => {
+	it("sync question returns early with no watchdog model and syncStallAction=notify", async () => {
 		const s = makeSetup({ config: cfg({ enabled: false, model: undefined, syncStallAction: "notify" }) });
 		const launch = s.mgr.launchSingle({ agent: "worker", task: "ask-question", async: false }, undefined, s.cwd);
 		const raced = await Promise.race([launch.then(() => "launched" as const), tick(500).then(() => "timeout" as const)]);
@@ -828,7 +828,7 @@ describe("sync early return & bounded stop", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("M1/Q-B: zombie resume refused while unwinding; late old-generation finish cannot corrupt the record", async () => {
+	it("zombie resume refused while unwinding; late old-generation finish cannot corrupt the record", async () => {
 		const s = makeSetup({ abortNever: true, stopTimeoutMs: 1000, completeFn: async () => hangJson() });
 		const run = await s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: true }, undefined, s.cwd);
 		await tick();
@@ -840,7 +840,7 @@ describe("sync early return & bounded stop", () => {
 		assert.equal(run.status, "stopped");
 		assert.equal(run.session, oldSession);
 		const genBefore = run.generation ?? 0;
-		// Q-B: resume refuses a zombie whose old executeRun has not finished.
+		// resume refuses a zombie whose old executeRun has not finished.
 		await assert.rejects(s.mgr.resumeRun(run.id, "hang-task", true, undefined, s.cwd), /still unwinding a hung tool; launch a fresh run instead/);
 		assert.equal(run.generation, genBefore);
 		assert.equal(run.zombie, true);
@@ -866,7 +866,7 @@ describe("sync early return & bounded stop", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("MF1: stopping a sync-blocked run that turns zombie returns the sync call (no parent hang, no later completion wake)", async () => {
+	it("stopping a sync-blocked run that turns zombie returns the sync call (no parent hang, no later completion wake)", async () => {
 		const s = makeSetup({ abortNever: true, stopTimeoutMs: 1000 });
 		const launch = s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: false }, undefined, s.cwd);
 		await tick();
@@ -881,7 +881,6 @@ describe("sync early return & bounded stop", () => {
 		assert.equal(run.zombie, true);
 		assert.equal(run.status, "stopped");
 		assert.equal(run.parentBlocked, false);
-		assert.match(run.stalledReport ?? "", /tool did not acknowledge abort after 1s \(zombie\)/);
 		assert.match(s.mgr.formatCompactResult(run), /zombie: abort requested/);
 		assert.equal(syncEarlyReturnNote(run), ""); // stopped, not "keeps running"
 		// When the hung tool finally returns, no misleading completion wake.
@@ -894,7 +893,7 @@ describe("sync early return & bounded stop", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("MF1: sync-parallel member stopped as zombie releases the blocked group call", async () => {
+	it("sync-parallel member stopped as zombie releases the blocked group call", async () => {
 		const s = makeSetup({ abortNever: true, stopTimeoutMs: 1000 });
 		const launch = s.mgr.launchParallel([{ agent: "worker", task: "fast" }, { agent: "worker", task: "hang-task" }], false, undefined, s.cwd);
 		await tick();
@@ -913,7 +912,7 @@ describe("sync early return & bounded stop", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("T1: zombie unwinds as current generation, then resume is allowed and completes", async () => {
+	it("zombie unwinds as current generation, then resume is allowed and completes", async () => {
 		const s = makeSetup({ abortNever: true, stopTimeoutMs: 1000 });
 		const run = await s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: true }, undefined, s.cwd);
 		await tick();
@@ -1171,7 +1170,7 @@ describe("stall report freshness", () => {
 	it("a report whose run moved on during a later check is dropped", async () => {
 		const runs = [stub("r-moved"), stub("r-hung")];
 		const wakes: string[] = [];
-		const wd = new Watchdog({ listRuns: () => runs, triggerStall: () => {} }, {
+		const wd = new Watchdog({ listRuns: () => runs, detachFromParent: () => {} }, {
 			getConfig: () => cfg(),
 			onWake: (m) => { wakes.push(m); },
 			completeFn: async ({ run }) => { if (run.id === "r-hung") runs[0]!.progress!.progressSeq++; return hangJson(); },
@@ -1188,7 +1187,7 @@ describe("stall report freshness", () => {
 		const wakes: string[] = [];
 		let release!: () => void;
 		let slow = true;
-		const make = () => new Watchdog({ listRuns: () => [stub("r-1"), stub("r-2")], triggerStall: () => {} }, {
+		const make = () => new Watchdog({ listRuns: () => [stub("r-1"), stub("r-2")], detachFromParent: () => {} }, {
 			getConfig: () => cfg({ checkTimeoutMs: 5000 }),
 			reportBatchMs: 20,
 			onWake: (m) => { wakes.push(m); },
@@ -1413,7 +1412,7 @@ describe("settings saves never wipe an unreadable settings.json", () => {
 			assert.throws(() => saveWatchdogConfig({ model: "cpa/x" }, tmp), /Settings not saved/);
 			assert.throws(() => saveAgentOverride("worker", { model: "cpa/x" }, tmp), /Settings not saved/);
 			assert.equal(fs.readFileSync(file, "utf8"), bad);
-			const wd = new Watchdog({ listRuns: () => [], triggerStall: () => {} }, { getConfig: () => loadWatchdogConfig(tmp) });
+			const wd = new Watchdog({ listRuns: () => [], detachFromParent: () => {} }, { getConfig: () => loadWatchdogConfig(tmp) });
 			assert.match(formatWatchdogState(wd.getState()), /^watchdog: disabled \(.*settings\.json is not /, "status names the broken file, not a missing model");
 			wd.stop();
 		}
@@ -1429,10 +1428,10 @@ describe("settings saves never wipe an unreadable settings.json", () => {
 	});
 });
 
-describe("watchdog state surfaces (S4)", () => {
+describe("watchdog state surfaces", () => {
 	it("getState/formatWatchdogState: active, no model, enabled:false, shut down", () => {
 		let config = cfg();
-		const stubMgr = { listRuns: () => [], triggerStall: () => {} };
+		const stubMgr = { listRuns: () => [], detachFromParent: () => {} };
 		const wd = new Watchdog(stubMgr as never, { getConfig: () => config });
 		assert.equal(formatWatchdogState(wd.getState()), "watchdog: active (cpa/test-model)");
 		config = cfg({ enabled: false, model: undefined });

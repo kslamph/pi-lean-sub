@@ -1,5 +1,7 @@
-import { loadWatchdogConfig, parseModelSpec } from "./agents.ts";
-import { formatDurationMs, formatStallReport, type SubagentManager } from "./runner.ts";
+import { parseModelSpec } from "./agents.ts";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { isActive } from "./run-state.ts";
+import { BUILTIN_TOOLS, formatDurationMs, formatStallReport, type WatchdogHooks } from "./runner.ts";
 import type { RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
 
 export interface WatchdogVerdict {
@@ -45,32 +47,25 @@ export class WatchdogModelResolutionError extends Error {
 	constructor(message: string) { super(message); this.name = "WatchdogModelResolutionError"; }
 }
 
-export interface WatchdogManagerLike {
+/** What the watchdog needs from SubagentManager. */
+export interface WatchdogManager {
 	listRuns: () => RunRecord[];
-	triggerStall: (run: RunRecord, report: string) => void;
-	attachWatchdog?: (hooks: { ensureStarted: () => void; maybeStop: () => void }) => void;
-	getAgentDirPath?: () => string | undefined;
+	detachFromParent: (run: RunRecord, stallReport?: string) => void;
+	attachWatchdog?: (hooks: WatchdogHooks) => void;
 }
 
+export type WatchdogRegistry = Pick<ModelRegistry, "find" | "getAll" | "hasConfiguredAuth" | "streamSimple">;
+
 export interface WatchdogOptions {
-	manager?: WatchdogManagerLike | SubagentManager;
-	getConfig?: () => WatchdogConfig;
-	config?: WatchdogConfig | (() => WatchdogConfig);
-	loadConfig?: () => WatchdogConfig;
-	getRegistry?: () => unknown;
-	getModelRegistry?: () => unknown;
-	registry?: unknown;
-	onWake?: (message: string, details?: Record<string, unknown>) => void;
-	wake?: (message: string, details?: Record<string, unknown>) => void;
-	notify?: (message: string, level?: string) => void;
+	getConfig: () => WatchdogConfig;
+	getRegistry?: () => WatchdogRegistry | undefined;
+	onWake?: (message: string, details: Record<string, unknown>) => void;
+	notify?: (message: string) => void;
+	/** Replaces the model call (tests). */
 	completeFn?: WatchdogCompleteFn;
-	complete?: WatchdogCompleteFn;
-	sweepIntervalMs?: number;
 	/** Longest a finished report waits to be combined with others from the same sweep. */
 	reportBatchMs?: number;
 }
-
-const BUILTIN = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
 
 export function buildEvidencePacket(run: RunRecord, now: number, config: WatchdogConfig): string {
 	const p = run.progress;
@@ -100,7 +95,7 @@ export function buildEvidencePacket(run: RunRecord, now: number, config: Watchdo
 	if (p?.phase === "llm" || p?.phase === "compaction") stopExpected = "yes (LLM fetch honors abort)";
 	else if (p?.phase === "tool" && p.inFlight.size > 0) {
 		const names = [...p.inFlight.values()].map((t) => t.name);
-		stopExpected = names.every((n) => BUILTIN.has(n)) ? "likely (built-in tools kill process tree / honor abort)" : "maybe not (non-built-in tool may ignore abort)";
+		stopExpected = names.every((n) => BUILTIN_TOOLS.has(n)) ? "likely (built-in tools kill process tree / honor abort)" : "maybe not (non-built-in tool may ignore abort)";
 	} else if (p?.phase === "retry_backoff") stopExpected = "yes (backoff timer)";
 	lines.push(`stopExpected=${stopExpected}`);
 	lines.push(`watchdogModel=${config.model ?? ""}`);
@@ -151,14 +146,30 @@ function normalizeResultText(result: unknown): string {
 	return result === undefined || result === null ? "" : String(result);
 }
 
+/** A quiet run at a point in time; stale once the run progresses, ends, or is resumed. */
 interface CandidateSnap {
 	run: RunRecord;
 	generation: number;
 	progressSeq: number;
 }
 
+function isStillQuiet({ run, generation, progressSeq }: CandidateSnap): boolean {
+	return run.status === "running" && (run.generation ?? 0) === generation && run.progress?.progressSeq === progressSeq;
+}
+
+interface CheckOutcome {
+	verdict: WatchdogVerdict;
+	/** The model call failed (after one retry). */
+	failed?: boolean;
+	/** The model cannot be used at all; retrying is pointless. */
+	resolutionError?: string;
+}
+
+/** Wait after the 1st, 2nd, and later reports of one stall. */
+const REPORT_SNOOZE_MS = [15, 30, 60].map((min) => min * 60 * 1000);
+
 export class Watchdog {
-	private readonly manager: WatchdogManagerLike;
+	private readonly manager: WatchdogManager;
 	private readonly opts: WatchdogOptions;
 	private timer: NodeJS.Timeout | undefined;
 	private disposed = false;
@@ -167,40 +178,24 @@ export class Watchdog {
 	private disabledFingerprint: string | undefined;
 	private disabledReason: string | undefined;
 	private consecutiveFailures = 0;
+	private internalErrorNotified = false;
 	private pause: { fingerprint: string; until: number; count: number; reason: string } | undefined;
 
-	constructor(managerOrOptions: WatchdogManagerLike | SubagentManager | WatchdogOptions, maybeOptions?: WatchdogOptions) {
-		let manager: WatchdogManagerLike | undefined;
-		let options: WatchdogOptions = {};
-		if (managerOrOptions && typeof (managerOrOptions as WatchdogManagerLike).listRuns === "function") {
-			manager = managerOrOptions as WatchdogManagerLike;
-			options = maybeOptions ?? {};
-		} else {
-			options = (managerOrOptions as WatchdogOptions) ?? {};
-			manager = options.manager as WatchdogManagerLike | undefined;
-		}
-		if (!manager) throw new Error("Watchdog requires a manager with listRuns()");
+	constructor(manager: WatchdogManager, options: WatchdogOptions) {
 		this.manager = manager;
-		this.opts = { ...options, manager };
-		try { this.manager.attachWatchdog?.({ ensureStarted: () => this.ensureStarted(), maybeStop: () => this.maybeStop() }); } catch {}
+		this.opts = options;
+		manager.attachWatchdog?.({ ensureStarted: () => this.ensureStarted(), maybeStop: () => this.maybeStop() });
 	}
-
-	start(): void { this.ensureStarted(); }
 
 	ensureStarted(): void {
 		if (this.disposed || this.timer) return;
-		let interval = this.opts.sweepIntervalMs ?? 20000;
-		try { interval = this.opts.sweepIntervalMs ?? this.getConfig().sweepIntervalMs ?? 20000; } catch {}
 		// Timer runs even when disabled (sweep no-ops); config is re-read per sweep so enabling mid-run works.
-		this.timer = setInterval(() => { void this.sweep(Date.now()); }, interval);
+		this.timer = setInterval(() => { void this.sweep(); }, this.opts.getConfig().sweepIntervalMs);
 		this.timer.unref?.();
 	}
 
 	maybeStop(): void {
-		try {
-			const active = this.manager.listRuns().some((r) => r.status === "running" || r.status === "waiting_reply");
-			if (!active) this.clearTimer();
-		} catch {}
+		if (!this.manager.listRuns().some(isActive)) this.clearTimer();
 	}
 
 	private clearTimer(): void {
@@ -210,40 +205,14 @@ export class Watchdog {
 	stop(): void {
 		this.disposed = true;
 		this.clearTimer();
-		try { this.currentAbort?.abort(); } catch {}
+		this.currentAbort?.abort();
 		this.currentAbort = undefined;
 	}
-
-	dispose(): void { this.stop(); }
 
 	get isDisposed(): boolean { return this.disposed; }
 	get isRunning(): boolean { return this.timer !== undefined; }
 
-	private getConfig(): WatchdogConfig {
-		if (typeof this.opts.getConfig === "function") return this.opts.getConfig();
-		if (typeof this.opts.loadConfig === "function") return this.opts.loadConfig();
-		if (this.opts.config && typeof this.opts.config === "object") return this.opts.config as WatchdogConfig;
-		if (typeof this.opts.config === "function") return (this.opts.config as () => WatchdogConfig)();
-		const dir = (() => { try { return this.manager.getAgentDirPath?.(); } catch { return undefined; } })();
-		return loadWatchdogConfig(dir);
-	}
-
-	private getRegistry(): unknown {
-		if (typeof this.opts.getRegistry === "function") return this.opts.getRegistry();
-		if (typeof this.opts.getModelRegistry === "function") return this.opts.getModelRegistry();
-		return this.opts.registry;
-	}
-
-	private wake(message: string, details: Record<string, unknown>): void {
-		const fn = this.opts.onWake ?? this.opts.wake;
-		if (!fn) return;
-		try { fn(message, details); } catch {}
-	}
-
-	private notify(message: string): void {
-		if (!this.opts.notify) return;
-		try { this.opts.notify(message, "warning"); } catch {}
-	}
+	private notify(message: string): void { this.opts.notify?.(message); }
 
 	private fingerprint(config: WatchdogConfig): string { return `${config.model ?? ""}|${config.thinking ?? ""}`; }
 
@@ -263,11 +232,10 @@ export class Watchdog {
 		if (first) this.notify(`Watchdog paused: calls failing (${reason}) after 2 consecutive failed checks for model "${model}"; retrying in ${formatDurationMs(delay)}, then with backoff`);
 	}
 
-	/** Current watchdog state for status surfaces (reads config; never throws). */
+	/** Current watchdog state for status surfaces (reads config). */
 	getState(now = Date.now()): WatchdogState {
 		if (this.disposed) return { state: "disabled", reason: "shut down" };
-		let config: WatchdogConfig;
-		try { config = this.getConfig(); } catch (err) { return { state: "disabled", reason: `config unreadable: ${err instanceof Error ? err.message : String(err)}` }; }
+		const config = this.opts.getConfig();
 		if (config.settingsError) return { state: "disabled", reason: config.settingsError };
 		if (!config.model) return { state: "disabled", reason: "no model configured" };
 		if (!config.enabled) return { state: "disabled", model: config.model, reason: "enabled: false in settings" };
@@ -282,33 +250,15 @@ export class Watchdog {
 	}
 
 	private async defaultComplete(packet: CompletePacket): Promise<string> {
-		let registry: any;
-		try { registry = this.getRegistry(); } catch (err) { throw new WatchdogModelResolutionError(err instanceof Error ? err.message : String(err)); }
-		if (!registry || typeof registry.streamSimple !== "function") throw new WatchdogModelResolutionError("watchdog model registry unavailable");
+		const registry = this.opts.getRegistry?.();
+		if (!registry) throw new WatchdogModelResolutionError("watchdog model registry unavailable");
 		const parsed = parseModelSpec(packet.modelSpec);
-		let model: any;
-		if (parsed.provider && parsed.modelId) {
-			model = typeof registry.find === "function" ? registry.find(parsed.provider, parsed.modelId) : undefined;
-			if (!model && typeof registry.getModel === "function") model = registry.getModel(parsed.provider, parsed.modelId);
-			if (!model && typeof registry.getAll === "function") model = registry.getAll().find((m: any) => m.provider === parsed.provider && m.id === parsed.modelId);
-			if (!model && typeof registry.getAllModels === "function") model = registry.getAllModels(parsed.provider).find((m: any) => m.id === parsed.modelId);
-		} else if (parsed.modelId && typeof registry.getAll === "function") {
-			model = registry.getAll().find((m: any) => m.id === parsed.modelId);
-		}
+		const model = parsed.provider && parsed.modelId
+			? registry.find(parsed.provider, parsed.modelId)
+			: registry.getAll().find((m) => m.id === parsed.modelId);
 		if (!model) throw new WatchdogModelResolutionError(`unknown watchdog model "${packet.modelSpec}"`);
-		if (typeof registry.hasConfiguredAuth === "function") {
-			const providerForAuth = model.provider ?? parsed.provider;
-			// ModelRuntime.hasConfiguredAuth(providerId: string); tolerate registries keyed by model object.
-			let sawFalse = false;
-			let authed = false;
-			for (const arg of [providerForAuth, model]) {
-				try {
-					const r = registry.hasConfiguredAuth(arg);
-					if (r === true) { authed = true; break; }
-					if (r === false) sawFalse = true;
-				} catch { /* try the other shape */ }
-			}
-			if (!authed && sawFalse) throw new WatchdogModelResolutionError(`watchdog model "${packet.modelSpec}" has no configured auth for provider "${String(providerForAuth)}"`);
+		if (!registry.hasConfiguredAuth(model)) {
+			throw new WatchdogModelResolutionError(`watchdog model "${packet.modelSpec}" has no configured auth for provider "${model.provider}"`);
 		}
 		const level = packet.thinking ?? parsed.thinking;
 		// pi-ai has no "off" level here: some adapters treat any non-empty value as thinking enabled.
@@ -317,22 +267,16 @@ export class Watchdog {
 		// No maxTokens: openai-* APIs count reasoning tokens (including default server-side
 		// reasoning when thinking is unset) against the cap, so any small cap risks empty /
 		// stopReason=length replies. The model default is used; the reply is short anyway.
-		const streamOptions: Record<string, unknown> = { reasoning: thinking, signal: packet.signal, maxRetries: 0, timeoutMs: packet.timeoutMs, cacheRetention: "none" };
 		const stream = registry.streamSimple(
 			model,
 			{ systemPrompt, messages: [{ role: "user", content: [{ type: "text", text: packet.evidence }], timestamp: packet.now }] },
-			streamOptions,
+			{ reasoning: thinking, signal: packet.signal, maxRetries: 0, timeoutMs: packet.timeoutMs, cacheRetention: "none" },
 		);
-		const msg = await stream.result();
-		if (!msg) throw new Error("watchdog model returned no message");
-		if (msg.stopReason === "error" || msg.stopReason === "aborted") throw new Error(msg.errorMessage ?? `watchdog stopReason=${msg.stopReason}`);
-		// normalizeResultText throws a clear failure for stopReason=length with no usable text.
-		return normalizeResultText(msg);
+		return normalizeResultText(await stream.result());
 	}
 
 	private async callOnce(packet: CompletePacket): Promise<string> {
-		const completeFn = this.opts.completeFn ?? this.opts.complete;
-		const rawPromise: Promise<unknown> = (async () => completeFn ? await completeFn(packet) : await this.defaultComplete(packet))();
+		const rawPromise = (async () => this.opts.completeFn ? await this.opts.completeFn(packet) : await this.defaultComplete(packet))();
 		// Avoid unhandled rejection if abandoned by hard timeout and later rejects
 		rawPromise.catch(() => {});
 		let timer: NodeJS.Timeout | undefined;
@@ -348,31 +292,24 @@ export class Watchdog {
 		}
 	}
 
-	private async callWithRetry(packet: CompletePacket): Promise<{ verdict: WatchdogVerdict; failed: boolean; raw: string; resolutionError?: string }> {
+	/** One check: a model call with one retry. Never throws. */
+	private async callWithRetry(packet: Omit<CompletePacket, "signal">): Promise<CheckOutcome> {
 		let lastError = "";
-		for (let attempt = 0; attempt < 2; attempt++) {
-			if (this.disposed) throw new Error("watchdog disposed");
+		for (let attempt = 0; attempt < 2 && !this.disposed; attempt++) {
 			const controller = new AbortController();
 			this.currentAbort = controller;
-			// Link packet signal semantics: use our controller signal for this attempt
-			const attemptPacket: CompletePacket = { ...packet, signal: controller.signal };
 			try {
-				const text = await this.callOnce(attemptPacket);
-				const parsed = parseVerdict(text);
-				if (parsed) return { verdict: parsed, failed: false, raw: text };
-				return { verdict: { verdict: "unknown", evidence: text.slice(0, 500) || "unparseable watchdog response" }, failed: false, raw: text };
+				const text = await this.callOnce({ ...packet, signal: controller.signal });
+				return { verdict: parseVerdict(text) ?? { verdict: "unknown", evidence: text.slice(0, 500) || "unparseable watchdog response" } };
 			} catch (err) {
-				if (err instanceof WatchdogModelResolutionError) {
-					return { verdict: { verdict: "unknown", evidence: err.message }, failed: false, resolutionError: err.message, raw: err.message };
-				}
 				lastError = err instanceof Error ? err.message : String(err);
-				try { controller.abort(); } catch {}
-				// retry once per check (failure policy Q-A)
+				if (err instanceof WatchdogModelResolutionError) return { verdict: { verdict: "unknown" }, resolutionError: lastError };
+				controller.abort();
 			} finally {
 				if (this.currentAbort === controller) this.currentAbort = undefined;
 			}
 		}
-		return { verdict: { verdict: "unknown", evidence: lastError || "watchdog unavailable" }, failed: true, raw: lastError };
+		return { verdict: { verdict: "unknown", evidence: lastError || "watchdog unavailable" }, failed: true };
 	}
 
 	async sweep(now = Date.now()): Promise<void> {
@@ -386,19 +323,17 @@ export class Watchdog {
 		const flush = (): void => {
 			clearTimeout(flushTimer);
 			flushTimer = undefined;
-			const live = pending.filter(({ run, generation, progressSeq }) =>
-				run.status === "running" && !run.zombie && (run.generation ?? 0) === generation && run.progress?.progressSeq === progressSeq);
+			const live = pending.filter(isStillQuiet);
 			pending = [];
 			if (this.disposed || live.length === 0) return;
-			this.wake(`<subagent-stalled count="${live.length}">\n${live.map((r) => r.text).join("\n\n")}\n</subagent-stalled>`, { watchdog: true, runIds: live.map((r) => r.run.id) });
+			this.opts.onWake?.(`<subagent-stalled count="${live.length}">\n${live.map((r) => r.text).join("\n\n")}\n</subagent-stalled>`, { watchdog: true, runIds: live.map((r) => r.run.id) });
 		};
 		try {
-			let config: WatchdogConfig;
-			try { config = this.getConfig(); } catch { return; }
+			const config = this.opts.getConfig();
 			if (!config.enabled || !config.model) return;
 			const fp = this.fingerprint(config);
 			if (this.disabledFingerprint !== undefined) {
-				if (this.disabledFingerprint === fp) return; // Q-A: disabled until model+thinking changes
+				if (this.disabledFingerprint === fp) return;
 				this.disabledFingerprint = undefined;
 				this.consecutiveFailures = 0;
 			}
@@ -406,55 +341,34 @@ export class Watchdog {
 				if (this.pause.fingerprint !== fp) { this.pause = undefined; this.consecutiveFailures = 0; }
 				else if (now < this.pause.until) return;
 			}
-			// If timer not running but sweep called manually (tests), proceed.
 			const candidates: CandidateSnap[] = [];
 			for (const run of this.manager.listRuns()) {
-				try {
-					if (run.status !== "running" || run.zombie || !run.progress) continue;
-					const p = run.progress;
-					const ws = (run.watchdog ??= { episode: p.progressSeq, reports: 0, nextCheckAt: 0, inFlight: false, unknownCount: 0 });
-					if (ws.episode !== p.progressSeq) { ws.episode = p.progressSeq; ws.reports = 0; ws.unknownCount = 0; ws.notifiedUnavailable = false; ws.nextCheckAt = 0; }
-					if (ws.inFlight) continue;
-					if (now < ws.nextCheckAt) continue;
-					const phaseIdle = p.phase === "tool" ? config.toolIdleMs : p.phase === "llm" || p.phase === "compaction" || p.phase === "idle" ? config.llmIdleMs : config.llmIdleMs;
-					// S2: retry backoff gets a full llmIdleMs grace after quietUntil before a check.
-					const threshold = p.phase === "retry_backoff" ? (p.quietUntil ?? p.lastProgressAt) + config.llmIdleMs : p.lastProgressAt + phaseIdle;
-					const gate = Math.max(threshold, p.quietUntil ?? 0);
-					if (!(now > gate)) continue;
-					candidates.push({ run, generation: run.generation ?? 0, progressSeq: p.progressSeq });
-				} catch {}
+				const p = run.progress;
+				if (run.status !== "running" || !p) continue;
+				const ws = (run.watchdog ??= { episode: p.progressSeq, reports: 0, nextCheckAt: 0, inFlight: false, unknownCount: 0 });
+				if (ws.episode !== p.progressSeq) { ws.episode = p.progressSeq; ws.reports = 0; ws.unknownCount = 0; ws.nextCheckAt = 0; }
+				if (ws.inFlight || now < ws.nextCheckAt) continue;
+				// A retry backoff is expected silence; the idle threshold starts when it ends.
+				const quietFrom = p.phase === "retry_backoff" ? p.quietUntil ?? p.lastProgressAt : p.lastProgressAt;
+				const gate = Math.max(quietFrom + (p.phase === "tool" ? config.toolIdleMs : config.llmIdleMs), p.quietUntil ?? 0);
+				if (now > gate) candidates.push({ run, generation: run.generation ?? 0, progressSeq: p.progressSeq });
 			}
-			if (candidates.length === 0) return;
 
 			for (const snap of candidates) {
 				if (this.disposed) break;
+				if (!isStillQuiet(snap)) continue;
 				const run = snap.run;
-				const p = run.progress;
-				if (!p || run.status !== "running" || run.zombie) continue;
-				if ((run.generation ?? 0) !== snap.generation || p.progressSeq !== snap.progressSeq) continue;
 				const ws = run.watchdog!;
-				// Episode reset on progress move
-				if (ws.episode !== p.progressSeq) { ws.episode = p.progressSeq; ws.reports = 0; ws.unknownCount = 0; ws.notifiedUnavailable = false; }
 				ws.inFlight = true;
-				let outcome: { verdict: WatchdogVerdict; failed: boolean; raw: string; resolutionError?: string } | undefined;
-				try {
-					const evidence = buildEvidencePacket(run, now, config);
-					outcome = await this.callWithRetry({ run, evidence, modelSpec: config.model, thinking: config.thinking, signal: new AbortController().signal, timeoutMs: config.checkTimeoutMs, config, now });
-				} catch (err) {
-					outcome = err instanceof WatchdogModelResolutionError
-						? { verdict: { verdict: "unknown", evidence: err.message }, failed: false, resolutionError: err.message, raw: err.message }
-						: { verdict: { verdict: "unknown", evidence: "watchdog unavailable" }, failed: true, raw: "" };
-				} finally {
-					ws.inFlight = false;
-				}
+				const { verdict, failed, resolutionError } = await this.callWithRetry({
+					run, evidence: buildEvidencePacket(run, now, config), modelSpec: config.model, thinking: config.thinking, timeoutMs: config.checkTimeoutMs, config, now,
+				});
+				ws.inFlight = false;
 				if (this.disposed) break;
-				if (!outcome) continue;
-				const { verdict, failed } = outcome;
-				// Model health is tracked before revalidation: it does not depend on the run's progress.
 
-				// Q-A resolution failure: notify once + disable until fingerprint changes. No report, no retries.
-				if (outcome.resolutionError) {
-					this.disableForFingerprint(fp, `Watchdog disabled: cannot resolve watchdog model "${config.model}": ${outcome.resolutionError} (no stall checks until the watchdog model/thinking setting changes)`, `cannot resolve model: ${outcome.resolutionError}`);
+				// Model health is tracked first: it does not depend on whether the run has progressed.
+				if (resolutionError) {
+					this.disableForFingerprint(fp, `Watchdog disabled: cannot resolve watchdog model "${config.model}": ${resolutionError} (no stall checks until the watchdog model/thinking setting changes)`, `cannot resolve model: ${resolutionError}`);
 					break;
 				}
 				// Call failure (throw/timeout/stopReason error|aborted|length-no-text): one retry
@@ -463,7 +377,7 @@ export class Watchdog {
 				if (failed) {
 					this.consecutiveFailures += 1;
 					if (this.consecutiveFailures >= 2) {
-						this.pauseAfterFailures(fp, config.model, verdict.evidence ?? outcome.raw ?? "error", now + (Date.now() - sweepStartedAt));
+						this.pauseAfterFailures(fp, config.model, verdict.evidence ?? "error", now + (Date.now() - sweepStartedAt));
 						break;
 					}
 					ws.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
@@ -473,35 +387,23 @@ export class Watchdog {
 				this.consecutiveFailures = 0;
 				this.pause = undefined;
 
-				// Revalidate after await
-				if (!run.progress || run.status !== "running" || run.zombie) continue;
-				if ((run.generation ?? 0) !== snap.generation || run.progress.progressSeq !== snap.progressSeq) continue;
+				if (!isStillQuiet(snap)) continue;
 
-				const escalateSnooze = (reports: number): number => {
-					if (reports <= 1) return 15 * 60 * 1000;
-					if (reports === 2) return 30 * 60 * 1000;
-					return 60 * 60 * 1000;
-				};
-
-				const emitReport = (evidenceLine: string, suggested?: string, prefix = ""): void => {
-					if (ws.reports >= config.maxReportsPerEpisode) {
-						ws.nextCheckAt = Number.MAX_SAFE_INTEGER;
+				const emitReport = (evidence: string, suggested?: string): void => {
+					ws.reports += 1;
+					ws.nextCheckAt = ws.reports >= config.maxReportsPerEpisode
+						? Number.MAX_SAFE_INTEGER // silent until the run progresses, which starts a new episode
+						: now + REPORT_SNOOZE_MS[Math.min(ws.reports, REPORT_SNOOZE_MS.length) - 1]!;
+					const report = formatStallReport(run, evidence, suggested, now);
+					if (run.parentBlocked) {
+						this.notify(`Subagent ${run.id} (${run.agent}) stalled: ${evidence}`);
+						if (config.syncStallAction === "return") this.manager.detachFromParent(run, report);
 						return;
 					}
-					ws.reports += 1;
-					ws.nextCheckAt = ws.reports >= config.maxReportsPerEpisode ? now + escalateSnooze(ws.reports) : now + escalateSnooze(ws.reports);
-					const reportText = formatStallReport(run, evidenceLine, suggested, now);
-					if (run.parentBlocked && config.syncStallAction === "return") {
-						this.notify(`Subagent ${run.id} (${run.agent}) stalled: ${evidenceLine}${prefix}`);
-						try { this.manager.triggerStall(run, reportText); } catch {}
-					} else if (run.parentBlocked && config.syncStallAction === "notify") {
-						this.notify(`Subagent ${run.id} (${run.agent}) stalled: ${evidenceLine}${prefix}`);
-					} else {
-						pending.push({ ...snap, text: prefix ? `${prefix}\n${reportText}` : reportText });
-						if (!flushTimer) {
-							flushTimer = setTimeout(flush, this.opts.reportBatchMs ?? REPORT_BATCH_MS);
-							flushTimer.unref?.();
-						}
+					pending.push({ ...snap, text: report });
+					if (!flushTimer) {
+						flushTimer = setTimeout(flush, this.opts.reportBatchMs ?? REPORT_BATCH_MS);
+						flushTimer.unref?.();
 					}
 				};
 
@@ -518,13 +420,16 @@ export class Watchdog {
 					ws.unknownCount += 1;
 					ws.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
 					if (ws.unknownCount >= 2) {
-						const rawEvidence = `watchdog unknown (raw): ${verdict.evidence ?? outcome.raw?.slice(0, 500) ?? ""}`;
-						emitReport(rawEvidence, "verify with status/logs; stop (bounded) and resume if stuck");
+						emitReport(`watchdog unknown (raw): ${verdict.evidence ?? ""}`, "verify with status/logs; stop (bounded) and resume if stuck");
 					}
 				}
 			}
-		} catch {
-			// Watchdog must never crash the parent
+		} catch (err) {
+			// Must never crash the parent, but must not go silently blind either.
+			if (!this.internalErrorNotified) {
+				this.internalErrorNotified = true;
+				this.notify(`Watchdog internal error: ${err instanceof Error ? err.message : String(err)}`);
+			}
 		} finally {
 			flush();
 			this.sweeping = false;
