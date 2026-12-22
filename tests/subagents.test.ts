@@ -6,7 +6,10 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import { discoverAgents, parseAgentMarkdown, parseModelSpec, resolveAgent, saveAgentOverride } from "../src/agents.ts";
 import { registerLeanSubagents } from "../src/index.ts";
-import { readLogTail, SubagentManager, type ChildSessionFactory } from "../src/runner.ts";
+import type { ChildSessionFactory } from "../src/child-session.ts";
+import { formatResults } from "../src/format.ts";
+import { readLogTail } from "../src/run-log.ts";
+import { SubagentManager } from "../src/runner.ts";
 import {
 	SUBAGENT_DESCRIPTION,
 	SUBAGENT_MANAGE_DESCRIPTION,
@@ -174,20 +177,20 @@ describe("SubagentManager lifecycle", () => {
 		});
 
 		// 1. Foreground run
-		const fg = await mgr.launchSingle({ agent: "researcher", task: "find entry", async: false }, undefined, cwd);
+		const fg = await mgr.launchSingle({ agent: "researcher", task: "find entry", async: false }, cwd);
 		assert.equal(fg.status, "completed");
 		assert.equal(fg.output, "done:researcher:find entry");
 		assert.equal(wakes.length, 0);
 
 		// 2. Resume completed run
-		const resumed = await mgr.resumeRun(fg.id, "also check tests", false, undefined, cwd);
+		const resumed = await mgr.resumeRun(fg.id, "also check tests", false, cwd);
 		assert.equal(resumed.status, "completed");
 		assert.equal(resumed.output, "done:researcher:also check tests");
 		assert.match(readLogTail(resumed.logFile), /also check tests/);
 
 		// 3. Async run + contact_supervisor wakes the parent + reply
 		const questionWake = nextWake(/<subagent-question/);
-		const qRun = await mgr.launchSingle({ agent: "worker", task: "ask-question", async: true }, undefined, cwd);
+		const qRun = await mgr.launchSingle({ agent: "worker", task: "ask-question", async: true }, cwd);
 		const questionMsg = await questionWake;
 		assert.equal(qRun.status, "waiting_reply");
 		assert.match(questionMsg, /Use option A or B\?/);
@@ -200,7 +203,7 @@ describe("SubagentManager lifecycle", () => {
 		assert.ok(wakes.some((w) => w.includes("<subagent-complete")));
 
 		// 4. Steer a running async child
-		const slow = await mgr.launchSingle({ agent: "worker", task: "slow-task", async: true }, undefined, cwd);
+		const slow = await mgr.launchSingle({ agent: "worker", task: "slow-task", async: true }, cwd);
 		await new Promise((r) => setTimeout(r, 20));
 		await mgr.steerRun(slow.id, "keep it brief");
 		releaseSlow?.();
@@ -214,7 +217,6 @@ describe("SubagentManager lifecycle", () => {
 				{ agent: "reviewer", task: "part2" },
 			],
 			false,
-			undefined,
 			cwd,
 		);
 		assert.equal(par.runs.length, 2);
@@ -224,7 +226,7 @@ describe("SubagentManager lifecycle", () => {
 		// 6. Recursion guard
 		process.env.PI_LEAN_SUBAGENT_DEPTH = "1";
 		await assert.rejects(
-			() => mgr.launchSingle({ agent: "researcher", task: "nested", async: false }, undefined, cwd),
+			() => mgr.launchSingle({ agent: "researcher", task: "nested", async: false }, cwd),
 			/recursion limit/i,
 		);
 		delete process.env.PI_LEAN_SUBAGENT_DEPTH;
@@ -479,7 +481,6 @@ describe("model-aware thinking choices", () => {
 
 describe("multi-run result budget", () => {
 	it("splits the inline output budget across runs in batch results", () => {
-		const mgr = new SubagentManager({ agentDir: makeTempDir("pi-lean-sub-budget-") });
 		const mk = (id: string, len: number): RunRecord => ({
 			id,
 			agent: "worker",
@@ -495,14 +496,14 @@ describe("multi-run result budget", () => {
 			toolCalls: 0,
 		});
 
-		const single = mgr.formatResults([mk("r0", 15_000)]);
+		const single = formatResults([mk("r0", 15_000)]);
 		assert.doesNotMatch(single, /truncated/);
 
-		const batch = mgr.formatResults(["r1", "r2", "r3", "r4"].map((id) => mk(id, 10_000)));
+		const batch = formatResults(["r1", "r2", "r3", "r4"].map((id) => mk(id, 10_000)));
 		assert.ok(batch.length < 17_500, `batch length ${batch.length}`);
 		assert.equal((batch.match(/truncated 6000 chars; use subagent_manage\(\{ action: "status"/g) ?? []).length, 4);
 
-		const many = mgr.formatResults(Array.from({ length: 20 }, (_, i) => mk(`m${i}`, 2_500)));
+		const many = formatResults(Array.from({ length: 20 }, (_, i) => mk(`m${i}`, 2_500)));
 		assert.equal((many.match(/truncated 500 chars/g) ?? []).length, 20);
 	});
 });

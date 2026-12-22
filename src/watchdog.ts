@@ -1,7 +1,9 @@
 import { parseModelSpec } from "./agents.ts";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { isActive } from "./run-state.ts";
-import { BUILTIN_TOOLS, formatDurationMs, formatStallReport, type WatchdogHooks } from "./runner.ts";
+import { BUILTIN_TOOLS } from "./child-session.ts";
+import { formatDurationMs, formatStallReport } from "./format.ts";
+import type { WatchdogHooks } from "./runner.ts";
 import type { RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
 
 export interface WatchdogVerdict {
@@ -155,6 +157,36 @@ interface CandidateSnap {
 
 function isStillQuiet({ run, generation, progressSeq }: CandidateSnap): boolean {
 	return run.status === "running" && (run.generation ?? 0) === generation && run.progress?.progressSeq === progressSeq;
+}
+
+/** Combines reports of one sweep. Checks run one by one and can be slow, so a report waits only `maxWaitMs`
+ * for others, and is dropped if its run moved on meanwhile. */
+class ReportBatch {
+	private pending: (CandidateSnap & { text: string })[] = [];
+	private timer: NodeJS.Timeout | undefined;
+	private readonly maxWaitMs: number;
+	private readonly send: (text: string, details: Record<string, unknown>) => void;
+
+	constructor(maxWaitMs: number, send: (text: string, details: Record<string, unknown>) => void) {
+		this.maxWaitMs = maxWaitMs;
+		this.send = send;
+	}
+
+	add(snap: CandidateSnap, text: string): void {
+		this.pending.push({ ...snap, text });
+		if (this.timer) return;
+		this.timer = setTimeout(() => this.flush(), this.maxWaitMs);
+		this.timer.unref?.();
+	}
+
+	flush(): void {
+		clearTimeout(this.timer);
+		this.timer = undefined;
+		const live = this.pending.filter(isStillQuiet);
+		this.pending = [];
+		if (live.length === 0) return;
+		this.send(`<subagent-stalled count="${live.length}">\n${live.map((r) => r.text).join("\n\n")}\n</subagent-stalled>`, { watchdog: true, runIds: live.map((r) => r.run.id) });
+	}
 }
 
 interface CheckOutcome {
@@ -315,114 +347,24 @@ export class Watchdog {
 	async sweep(now = Date.now()): Promise<void> {
 		if (this.disposed || this.sweeping) return;
 		this.sweeping = true;
-		const sweepStartedAt = Date.now();
-		let pending: Array<CandidateSnap & { text: string }> = [];
-		let flushTimer: NodeJS.Timeout | undefined;
-		// Checks run one by one and can be slow, so a report waits only briefly for others,
-		// and is dropped if its run moved on while it was queued.
-		const flush = (): void => {
-			clearTimeout(flushTimer);
-			flushTimer = undefined;
-			const live = pending.filter(isStillQuiet);
-			pending = [];
-			if (this.disposed || live.length === 0) return;
-			this.opts.onWake?.(`<subagent-stalled count="${live.length}">\n${live.map((r) => r.text).join("\n\n")}\n</subagent-stalled>`, { watchdog: true, runIds: live.map((r) => r.run.id) });
-		};
+		const startedAt = Date.now();
+		const reports = new ReportBatch(this.opts.reportBatchMs ?? REPORT_BATCH_MS, (text, details) => {
+			if (!this.disposed) this.opts.onWake?.(text, details);
+		});
 		try {
 			const config = this.opts.getConfig();
-			if (!config.enabled || !config.model) return;
-			const fp = this.fingerprint(config);
-			if (this.disabledFingerprint !== undefined) {
-				if (this.disabledFingerprint === fp) return;
-				this.disabledFingerprint = undefined;
-				this.consecutiveFailures = 0;
-			}
-			if (this.pause) {
-				if (this.pause.fingerprint !== fp) { this.pause = undefined; this.consecutiveFailures = 0; }
-				else if (now < this.pause.until) return;
-			}
-			const candidates: CandidateSnap[] = [];
-			for (const run of this.manager.listRuns()) {
-				const p = run.progress;
-				if (run.status !== "running" || !p) continue;
-				const ws = (run.watchdog ??= { episode: p.progressSeq, reports: 0, nextCheckAt: 0, inFlight: false, unknownCount: 0 });
-				if (ws.episode !== p.progressSeq) { ws.episode = p.progressSeq; ws.reports = 0; ws.unknownCount = 0; ws.nextCheckAt = 0; }
-				if (ws.inFlight || now < ws.nextCheckAt) continue;
-				// A retry backoff is expected silence; the idle threshold starts when it ends.
-				const quietFrom = p.phase === "retry_backoff" ? p.quietUntil ?? p.lastProgressAt : p.lastProgressAt;
-				const gate = Math.max(quietFrom + (p.phase === "tool" ? config.toolIdleMs : config.llmIdleMs), p.quietUntil ?? 0);
-				if (now > gate) candidates.push({ run, generation: run.generation ?? 0, progressSeq: p.progressSeq });
-			}
-
-			for (const snap of candidates) {
-				if (this.disposed) break;
+			if (!config.enabled || !config.model || !this.isModelUsable(config, now)) return;
+			for (const snap of this.findQuietRuns(config, now)) {
 				if (!isStillQuiet(snap)) continue;
-				const run = snap.run;
-				const ws = run.watchdog!;
-				ws.inFlight = true;
-				const { verdict, failed, resolutionError } = await this.callWithRetry({
-					run, evidence: buildEvidencePacket(run, now, config), modelSpec: config.model, thinking: config.thinking, timeoutMs: config.checkTimeoutMs, config, now,
+				const outcome = await this.callWithRetry({
+					run: snap.run, evidence: buildEvidencePacket(snap.run, now, config), modelSpec: config.model, thinking: config.thinking, timeoutMs: config.checkTimeoutMs, config, now,
 				});
-				ws.inFlight = false;
-				if (this.disposed) break;
-
+				if (this.disposed) return;
 				// Model health is tracked first: it does not depend on whether the run has progressed.
-				if (resolutionError) {
-					this.disableForFingerprint(fp, `Watchdog disabled: cannot resolve watchdog model "${config.model}": ${resolutionError} (no stall checks until the watchdog model/thinking setting changes)`, `cannot resolve model: ${resolutionError}`);
-					break;
-				}
-				// Call failure (throw/timeout/stopReason error|aborted|length-no-text): one retry
-				// already happened per check; after 2 consecutive failed checks pause with backoff.
-				// Once paused, each due retry is a single check. No raw-evidence wake.
-				if (failed) {
-					this.consecutiveFailures += 1;
-					if (this.consecutiveFailures >= 2) {
-						this.pauseAfterFailures(fp, config.model, verdict.evidence ?? "error", now + (Date.now() - sweepStartedAt));
-						break;
-					}
-					ws.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
-					continue;
-				}
-				// Any returned verdict (including "unknown" / unparseable text) means the model is reachable.
-				this.consecutiveFailures = 0;
-				this.pause = undefined;
-
-				if (!isStillQuiet(snap)) continue;
-
-				const emitReport = (evidence: string, suggested?: string): void => {
-					ws.reports += 1;
-					ws.nextCheckAt = ws.reports >= config.maxReportsPerEpisode
-						? Number.MAX_SAFE_INTEGER // silent until the run progresses, which starts a new episode
-						: now + REPORT_SNOOZE_MS[Math.min(ws.reports, REPORT_SNOOZE_MS.length) - 1]!;
-					const report = formatStallReport(run, evidence, suggested, now);
-					if (run.parentBlocked) {
-						this.notify(`Subagent ${run.id} (${run.agent}) stalled: ${evidence}`);
-						if (config.syncStallAction === "return") this.manager.detachFromParent(run, report);
-						return;
-					}
-					pending.push({ ...snap, text: report });
-					if (!flushTimer) {
-						flushTimer = setTimeout(flush, this.opts.reportBatchMs ?? REPORT_BATCH_MS);
-						flushTimer.unref?.();
-					}
-				};
-
-				if (verdict.verdict === "hang" || verdict.verdict === "likely") {
-					ws.unknownCount = 0;
-					emitReport(verdict.evidence ?? verdict.verdict, verdict.suggestedNext);
-				} else if (verdict.verdict === "legit") {
-					ws.unknownCount = 0;
-					const secs = Math.min(3600, Math.max(300, verdict.expectedRemainingSec ?? 900));
-					ws.nextCheckAt = now + secs * 1000;
-				} else {
-					// Parsed unknown verdict / unparseable reply: recheck at toolIdle/2;
-					// after 2 unknowns treat as likely and report (model verdict, not failure).
-					ws.unknownCount += 1;
-					ws.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
-					if (ws.unknownCount >= 2) {
-						emitReport(`watchdog unknown (raw): ${verdict.evidence ?? ""}`, "verify with status/logs; stop (bounded) and resume if stuck");
-					}
-				}
+				const health = this.trackModelHealth(outcome, config, now + (Date.now() - startedAt));
+				if (health === "unusable") return;
+				if (health === "failed") snap.run.watchdog!.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
+				else if (isStillQuiet(snap)) this.applyVerdict(snap, outcome.verdict, config, now, reports);
 			}
 		} catch (err) {
 			// Must never crash the parent, but must not go silently blind either.
@@ -431,8 +373,92 @@ export class Watchdog {
 				this.notify(`Watchdog internal error: ${err instanceof Error ? err.message : String(err)}`);
 			}
 		} finally {
-			flush();
+			reports.flush();
 			this.sweeping = false;
 		}
+	}
+
+	/** False while disabled or paused for this model+thinking setting; changing the setting clears both. */
+	private isModelUsable(config: WatchdogConfig, now: number): boolean {
+		const fp = this.fingerprint(config);
+		if (this.disabledFingerprint === fp) return false;
+		if (this.pause?.fingerprint === fp) return now >= this.pause.until;
+		if (this.disabledFingerprint !== undefined || this.pause) {
+			this.disabledFingerprint = undefined;
+			this.pause = undefined;
+			this.consecutiveFailures = 0;
+		}
+		return true;
+	}
+
+	/** Runs that have been silent past the threshold of their phase and are due for a check. */
+	private findQuietRuns(config: WatchdogConfig, now: number): CandidateSnap[] {
+		const quiet: CandidateSnap[] = [];
+		for (const run of this.manager.listRuns()) {
+			const p = run.progress;
+			if (run.status !== "running" || !p) continue;
+			// Progress starts a new episode, with fresh report limits.
+			if (run.watchdog?.episode !== p.progressSeq) run.watchdog = { episode: p.progressSeq, reports: 0, nextCheckAt: 0, unknownCount: 0 };
+			if (now < run.watchdog.nextCheckAt) continue;
+			// A retry backoff is expected silence; the idle threshold starts when it ends.
+			const quietFrom = p.phase === "retry_backoff" ? p.quietUntil ?? p.lastProgressAt : p.lastProgressAt;
+			const gate = Math.max(quietFrom + (p.phase === "tool" ? config.toolIdleMs : config.llmIdleMs), p.quietUntil ?? 0);
+			if (now > gate) quiet.push({ run, generation: run.generation ?? 0, progressSeq: p.progressSeq });
+		}
+		return quiet;
+	}
+
+	/** An unusable model turns the watchdog off; two failed checks in a row pause it with backoff; any reply clears both. */
+	private trackModelHealth({ verdict, failed, resolutionError }: CheckOutcome, config: WatchdogConfig, now: number): "ok" | "failed" | "unusable" {
+		const fp = this.fingerprint(config);
+		if (resolutionError) {
+			this.disableForFingerprint(fp, `Watchdog disabled: cannot resolve watchdog model "${config.model}": ${resolutionError} (no stall checks until the watchdog model/thinking setting changes)`, `cannot resolve model: ${resolutionError}`);
+			return "unusable";
+		}
+		if (failed) {
+			this.consecutiveFailures += 1;
+			if (this.consecutiveFailures < 2) return "failed";
+			this.pauseAfterFailures(fp, config.model!, verdict.evidence ?? "error", now);
+			return "unusable";
+		}
+		this.consecutiveFailures = 0;
+		this.pause = undefined;
+		return "ok";
+	}
+
+	private applyVerdict(snap: CandidateSnap, verdict: WatchdogVerdict, config: WatchdogConfig, now: number, reports: ReportBatch): void {
+		const ws = snap.run.watchdog!;
+		if (verdict.verdict === "legit") {
+			ws.unknownCount = 0;
+			ws.nextCheckAt = now + Math.min(3600, Math.max(300, verdict.expectedRemainingSec ?? 900)) * 1000;
+			return;
+		}
+		if (verdict.verdict === "unknown") {
+			// Includes unparseable replies. Recheck soon; the second one in a row is reported.
+			ws.unknownCount += 1;
+			ws.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
+			if (ws.unknownCount >= 2) {
+				this.report(snap, `watchdog unknown (raw): ${verdict.evidence ?? ""}`, "verify with status/logs; stop (bounded) and resume if stuck", config, now, reports);
+			}
+			return;
+		}
+		ws.unknownCount = 0;
+		this.report(snap, verdict.evidence ?? verdict.verdict, verdict.suggestedNext, config, now, reports);
+	}
+
+	private report(snap: CandidateSnap, evidence: string, suggested: string | undefined, config: WatchdogConfig, now: number, reports: ReportBatch): void {
+		const { run } = snap;
+		const ws = run.watchdog!;
+		ws.reports += 1;
+		ws.nextCheckAt = ws.reports >= config.maxReportsPerEpisode
+			? Number.MAX_SAFE_INTEGER // silent until the run progresses, which starts a new episode
+			: now + REPORT_SNOOZE_MS[Math.min(ws.reports, REPORT_SNOOZE_MS.length) - 1]!;
+		const text = formatStallReport(run, evidence, suggested, now);
+		if (!run.parentBlocked) {
+			reports.add(snap, text);
+			return;
+		}
+		this.notify(`Subagent ${run.id} (${run.agent}) stalled: ${evidence}`);
+		if (config.syncStallAction === "return") this.manager.detachFromParent(run, text);
 	}
 }

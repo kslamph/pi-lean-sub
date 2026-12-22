@@ -3,7 +3,7 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { discoverAgents, getAgentDir, loadWatchdogConfig, parseModelSpec, saveAgentOverride, saveWatchdogConfig } from "./agents.ts";
-import { readLogTail } from "./runner.ts";
+import { readLogTail } from "./run-log.ts";
 import { isActive } from "./run-state.ts";
 import type { RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
 

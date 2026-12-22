@@ -1,0 +1,130 @@
+import { isActive, isUnwinding } from "./run-state.ts";
+import type { RunRecord } from "./types.ts";
+
+const INLINE_OUTPUT_MAX = 16_000;
+/** Per-run output floor when several runs share the INLINE_OUTPUT_MAX budget. */
+const MULTI_OUTPUT_MIN = 2_000;
+
+export function formatDurationMs(ms: number): string {
+	const secs = Math.max(0, Math.floor(ms / 1000));
+	if (secs < 60) return `${secs}s`;
+	const m = Math.floor(secs / 60);
+	const s = secs % 60;
+	if (m < 60) return `${m}m${s.toString().padStart(2, "0")}s`;
+	const h = Math.floor(m / 60);
+	return `${h}h${(m % 60).toString().padStart(2, "0")}m`;
+}
+
+/** One-line progress summary for status surfaces. */
+export function formatProgressSummary(run: RunRecord, now = Date.now()): string {
+	const p = run.progress;
+	if (!p) return run.currentTool ? `tool=${run.currentTool}` : "";
+	const idle = formatDurationMs(now - p.lastProgressAt);
+	const parts = [`phase=${p.phase}`, `idle=${idle}`];
+	if (p.inFlight.size > 0) {
+		const tools = [...p.inFlight.values()].map((t) => `${t.name}(${formatDurationMs(now - t.startedAt)})`);
+		parts.push(`in-flight=${tools.join(",")}`);
+	}
+	return parts.join(" ");
+}
+
+export function formatStallReport(run: RunRecord, evidence?: string, suggestedNext?: string, now = Date.now()): string {
+	const p = run.progress;
+	const lines = [`<subagent-stalled id="${run.id}" agent="${run.agent}">`];
+	lines.push(`Run ${run.id} (${run.agent}) appears stalled.`);
+	if (p) {
+		lines.push(`phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
+		for (const t of p.inFlight.values()) {
+			lines.push(`in-flight tool: ${t.name} args=${t.argsFull.slice(0, 1000)} elapsed=${formatDurationMs(now - t.startedAt)} idle=${formatDurationMs(now - t.lastUpdateAt)}${t.parentToolCallId ? ` parentToolCallId=${t.parentToolCallId}` : ""}`);
+			if (t.outputTail) lines.push(`output tail: ${t.outputTail.slice(-500).replace(/\s+/g, " ")}`);
+		}
+	}
+	if (evidence) lines.push(`evidence: ${evidence}`);
+	if (suggestedNext) lines.push(`suggested: ${suggestedNext}`);
+	lines.push(`Verify with subagent_manage({ action: "status", id: "${run.id}" }) / logs; stop is bounded, then resume if needed.`);
+	lines.push(`</subagent-stalled>`);
+	return lines.join("\n");
+}
+
+function truncateInline(text: string, logFile: string, runId: string, max = INLINE_OUTPUT_MAX): string {
+	if (text.length <= max) return text;
+	const head = text.slice(0, max);
+	const more = max < INLINE_OUTPUT_MAX ? `subagent_manage({ action: "status", id: "${runId}" }), ` : "";
+	return `${head}\n\n[truncated ${text.length - max} chars; use ${more}subagent_manage({ action: "logs", id: "${runId}" }) or read ${logFile}]`;
+}
+
+/** Several runs' results sharing one INLINE_OUTPUT_MAX output budget (floor MULTI_OUTPUT_MIN each). */
+export function formatResults(runs: readonly RunRecord[]): string {
+	const perRun = runs.length > 1 ? Math.max(MULTI_OUTPUT_MIN, Math.floor(INLINE_OUTPUT_MAX / runs.length)) : INLINE_OUTPUT_MAX;
+	return runs.map((r) => formatCompactResult(r, perRun)).join("\n\n---\n\n");
+}
+
+/** A run's status, question, error, progress, and (truncated) output for the coordinator. */
+export function formatCompactResult(run: RunRecord, maxOutput = INLINE_OUTPUT_MAX): string {
+	const dur = ((run.endedAt ?? Date.now()) - run.startedAt) / 1000;
+	const header = `[${run.id}] ${run.agent} (${run.status}, ${dur.toFixed(1)}s)`;
+	const lines = [header];
+	if (run.pendingQuestion) {
+		lines.push(`Question (${run.pendingQuestion.reason}): ${run.pendingQuestion.question}`);
+		lines.push(`Reply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })`);
+	}
+	if (run.error) lines.push(`Error: ${run.error}`);
+	if (run.zombie) {
+		lines.push(isUnwinding(run)
+			? "zombie: abort requested but tool did not acknowledge; run marked stopped"
+			: "zombie: hung tool has since exited; resume and cleanup are available");
+	}
+	if (run.stalledReport) lines.push(run.stalledReport);
+	if (run.status === "running" && run.progress) {
+		const now = Date.now();
+		const p = run.progress;
+		lines.push(`phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
+		for (const t of p.inFlight.values()) {
+			lines.push(`in-flight: ${t.name} ${t.argsFull.slice(0, 200)} (elapsed ${formatDurationMs(now - t.startedAt)}, idle ${formatDurationMs(now - t.lastUpdateAt)})`);
+			if (t.outputTail) lines.push(`tail: ${t.outputTail.slice(-300).replace(/\s+/g, " ")}`);
+		}
+	}
+	if (run.output) lines.push(truncateInline(run.output, run.logFile, run.id, maxOutput));
+	if (run.worktreeSummary) lines.push(`Worktree:\n${run.worktreeSummary}`);
+	return lines.join("\n");
+}
+
+/** One line per run for list/status. */
+export function formatRunLine(r: RunRecord): string {
+	const dur = ((r.endedAt ?? Date.now()) - r.startedAt) / 1000;
+	let extra = "";
+	if (r.status === "waiting_reply" && r.pendingQuestion) extra = ` — QUESTION: ${r.pendingQuestion.question.slice(0, 120)}`;
+	else if (r.worktree && !r.worktree.cleaned) extra = ` — branch:${r.worktree.branch}`;
+	if (r.status === "running") {
+		const summary = formatProgressSummary(r);
+		if (summary) extra += ` · ${summary}`;
+		const firstTool = r.progress ? [...r.progress.inFlight.values()][0] : undefined;
+		if (firstTool) extra += ` · ${firstTool.name} ${firstTool.argsFull.slice(0, 80)}`;
+		const tail = firstTool?.outputTail;
+		if (tail) extra += ` · tail:${tail.slice(-120).replace(/\s+/g, " ")}`;
+	}
+	if (r.status === "failed" && r.error) extra += ` — ERROR: ${r.error.replace(/\s+/g, " ").slice(0, 160)}`;
+	if (r.zombie) extra += isUnwinding(r) ? " · zombie" : " · zombie (tool exited)";
+	return `- ${r.id} [${r.status}] ${r.agent} (${r.label}, ${dur.toFixed(1)}s)${extra}`;
+}
+
+/** Note appended to sync single/resume results when the call returned early (child still running). */
+export function syncEarlyReturnNote(run: RunRecord): string {
+	if (run.status === "waiting_reply") return "Note: this call returned early because the child is waiting for your reply. It continues in the background once you reply, and you will be woken on completion. Do not relaunch a duplicate.";
+	if (run.status !== "running") return "";
+	return "Note: this call returned early due to a suspected stall; the child KEEPS RUNNING in the background and you will be woken on completion. Do not relaunch a duplicate (resume/status will show it running).";
+}
+
+/** Note appended to a sync-parallel early return. */
+export function syncParallelEarlyReturnNote(groupId: string, queued: number, runs: readonly RunRecord[]): string {
+	if (!runs.some(isActive)) return "";
+	const reason = runs.some((r) => r.status === "waiting_reply")
+		? "a child is waiting for your reply (reply with subagent_manage)"
+		: "of a suspected stall";
+	return `Note: this call returned early because ${reason}. Unfinished tasks KEEP RUNNING in the background; do not relaunch duplicates. ${queued} task(s) still queued behind maxConc; a batch wake for group ${groupId} follows when all tasks in the group finish.`;
+}
+
+/** Note for parallel tasks dropped from the queue by a group stop / stopAll. */
+export function cancelledTasksNote(cancelled: number): string {
+	return cancelled > 0 ? `${cancelled} queued task(s) cancelled by stop; never launched.` : "";
+}

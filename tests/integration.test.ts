@@ -101,7 +101,7 @@ describe("real child sessions with a scripted model", () => {
 		fs.rmSync(root, { recursive: true, force: true });
 	});
 
-	const launch = (script: string, async = false) => mgr.launchSingle({ agent: "scripted", task: `SCRIPT:${script}`, async }, undefined, root);
+	const launch = (script: string, async = false) => mgr.launchSingle({ agent: "scripted", task: `SCRIPT:${script}`, async }, root);
 	const until = async (cond: () => boolean) => {
 		const deadline = Date.now() + 10_000;
 		while (!cond()) {
@@ -121,7 +121,7 @@ describe("real child sessions with a scripted model", () => {
 
 	it("resume continues the persisted conversation", async () => {
 		const run = await launch("bash");
-		await mgr.resumeRun(run.id, "SCRIPT:quick", false, undefined, root);
+		await mgr.resumeRun(run.id, "SCRIPT:quick", false, root);
 		assert.equal(run.output, "quick-done");
 		assert.ok(requests.at(-1)!.messages.some((m) => contentText(m.content) === "SCRIPT:bash"));
 	});

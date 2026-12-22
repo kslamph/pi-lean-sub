@@ -1,48 +1,24 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-	createAgentSessionFromServices,
-	createAgentSessionServices,
-	SessionManager,
-	type ExtensionContext,
-	type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import { discoverAgents, getAgentDir, loadWatchdogConfig, normalizeThinking, parseModelSpec, resolveAgent } from "./agents.ts";
+import { discoverAgents, loadWatchdogConfig, normalizeThinking, parseModelSpec, resolveAgent } from "./agents.ts";
+import { defaultChildSessionFactory, type ChildSessionFactory } from "./child-session.ts";
+import { cancelledTasksNote, formatCompactResult, formatResults } from "./format.ts";
+import { applyProgress, bumpProgress, makeRunProgress } from "./progress.ts";
+import { appendLogBounded } from "./run-log.ts";
 import { isActive, isUnwinding } from "./run-state.ts";
-import type { AgentDef, InFlightTool, ProgressEvent, ProgressPhase, RunProgress, RunRecord, RunSessionHandle, SingleTaskInput, ThinkingLevel } from "./types.ts";
+import type { AgentDef, RunRecord, RunSessionHandle, SingleTaskInput } from "./types.ts";
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "./worktree.ts";
 
-export const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
-const INLINE_OUTPUT_MAX = 16_000;
-/** Per-run output floor when several runs share the INLINE_OUTPUT_MAX budget. */
-const MULTI_OUTPUT_MIN = 2_000;
-const LOG_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_CONCURRENCY = 4;
-
-export interface ChildSessionFactoryInput {
-	run: RunRecord;
-	agent: AgentDef;
-	cwd: string;
-	sessionFile: string;
-	resume: boolean;
-	parentCtx?: ExtensionContext;
-	contactSupervisorTool: ToolDefinition;
-	onTextDelta: (text: string) => void;
-	onProgress: (ev: ProgressEvent) => void;
-}
-
-export type ChildSessionFactory = (input: ChildSessionFactoryInput) => Promise<{
-	handle: RunSessionHandle;
-	getFinalText: () => string;
-	/** Set when the last model call failed: pi's prompt() resolves normally in that case. */
-	getFailure?: () => { error: string; partialText: string } | undefined;
-}>;
 
 export interface RunnerCallbacks {
 	onWake?: (message: string, details: Record<string, unknown>) => void;
 	onStateChange?: () => void;
+	/** The live parent context; read at each launch, because pi invalidates old ones on reload. */
+	getParentCtx?: () => ExtensionContext | undefined;
 }
 
 export interface WatchdogHooks {
@@ -50,325 +26,24 @@ export interface WatchdogHooks {
 	maybeStop: () => void;
 }
 
-export function formatDurationMs(ms: number): string {
-	const secs = Math.max(0, Math.floor(ms / 1000));
-	if (secs < 60) return `${secs}s`;
-	const m = Math.floor(secs / 60);
-	const s = secs % 60;
-	if (m < 60) return `${m}m${s.toString().padStart(2, "0")}s`;
-	const h = Math.floor(m / 60);
-	return `${h}h${(m % 60).toString().padStart(2, "0")}m`;
-}
-
-function stringifyArgs(args: unknown, max = 4000): string {
-	if (args === undefined || args === null) return "";
-	if (typeof args === "string") return args.slice(0, max);
-	try {
-		return JSON.stringify(args)?.slice(0, max) ?? "";
-	} catch {
-		return String(args).slice(0, max);
-	}
-}
-
-function extractPartialText(partial: unknown): string {
-	if (partial === undefined || partial === null) return "";
-	if (typeof partial === "string") return partial;
-	if (typeof partial === "object") {
-		const rec = partial as Record<string, unknown>;
-		if (Array.isArray(rec.content)) {
-			return rec.content
-				.map((c) => {
-					if (typeof c === "string") return c;
-					if (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string") return (c as { text: string }).text;
-					return "";
-				})
-				.join("");
-		}
-		for (const key of ["output", "text", "delta"]) {
-			if (typeof rec[key] === "string") return rec[key] as string;
-		}
-		try { return JSON.stringify(partial) ?? ""; } catch { return ""; }
-	}
-	return String(partial);
-}
-
-export function makeRunProgress(now = Date.now()): RunProgress {
-	return { phase: "idle", lastProgressAt: now, progressSeq: 0, inFlight: new Map(), history: [], lastAssistantExcerpt: "" };
-}
-
-function summarizeArgs60(argsFull: string): string {
-	if (!argsFull) return "";
-	try {
-		const parsed = JSON.parse(argsFull) as Record<string, unknown>;
-		for (const key of ["path", "file", "command", "pattern", "query", "url", "message"]) {
-			if (typeof parsed[key] === "string" && parsed[key]) return (parsed[key] as string).replace(/\s+/g, " ").slice(0, 60);
-		}
-	} catch { /* fall through */ }
-	return argsFull.replace(/\s+/g, " ").slice(0, 60);
-}
-
-/** One-line progress summary for status surfaces. */
-export function formatProgressSummary(run: RunRecord, now = Date.now()): string {
-	const p = run.progress;
-	if (!p) return run.currentTool ? `tool=${run.currentTool}` : "";
-	const idle = formatDurationMs(now - p.lastProgressAt);
-	const parts = [`phase=${p.phase}`, `idle=${idle}`];
-	if (p.inFlight.size > 0) {
-		const tools = [...p.inFlight.values()].map((t) => `${t.name}(${formatDurationMs(now - t.startedAt)})`);
-		parts.push(`in-flight=${tools.join(",")}`);
-	}
-	return parts.join(" ");
-}
-
-export function formatStallReport(run: RunRecord, evidence?: string, suggestedNext?: string, now = Date.now()): string {
-	const p = run.progress;
-	const lines = [`<subagent-stalled id="${run.id}" agent="${run.agent}">`];
-	lines.push(`Run ${run.id} (${run.agent}) appears stalled.`);
-	if (p) {
-		lines.push(`phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
-		for (const t of p.inFlight.values()) {
-			lines.push(`in-flight tool: ${t.name} args=${t.argsFull.slice(0, 1000)} elapsed=${formatDurationMs(now - t.startedAt)} idle=${formatDurationMs(now - t.lastUpdateAt)}${t.parentToolCallId ? ` parentToolCallId=${t.parentToolCallId}` : ""}`);
-			if (t.outputTail) lines.push(`output tail: ${t.outputTail.slice(-500).replace(/\s+/g, " ")}`);
-		}
-	}
-	if (evidence) lines.push(`evidence: ${evidence}`);
-	if (suggestedNext) lines.push(`suggested: ${suggestedNext}`);
-	lines.push(`Verify with subagent_manage({ action: "status", id: "${run.id}" }) / logs; stop is bounded, then resume if needed.`);
-	lines.push(`</subagent-stalled>`);
-	return lines.join("\n");
-}
-
 function shortId(): string {
 	return crypto.randomBytes(4).toString("hex");
 }
 
-function extractAssistantText(messages: readonly unknown[]): string {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const msg = messages[i] as { role?: string; content?: unknown } | undefined;
-		if (!msg || msg.role !== "assistant") continue;
-		if (typeof msg.content === "string") return msg.content;
-		if (Array.isArray(msg.content)) {
-			const texts = msg.content
-				.filter((c): c is { type: string; text: string } => typeof c === "object" && c !== null && (c as { type?: string }).type === "text" && typeof (c as { text?: string }).text === "string")
-				.map((c) => c.text);
-			if (texts.length > 0) return texts.join("\n");
-		}
-	}
-	return "";
-}
-
-function truncateInline(text: string, logFile: string, runId: string, max = INLINE_OUTPUT_MAX): string {
-	if (text.length <= max) return text;
-	const head = text.slice(0, max);
-	const more = max < INLINE_OUTPUT_MAX ? `subagent_manage({ action: "status", id: "${runId}" }), ` : "";
-	return `${head}\n\n[truncated ${text.length - max} chars; use ${more}subagent_manage({ action: "logs", id: "${runId}" }) or read ${logFile}]`;
-}
-
-function appendLogBounded(logFile: string, chunk: string): void {
-	try {
-		const stat = fs.existsSync(logFile) ? fs.statSync(logFile) : undefined;
-		if (stat && stat.size >= LOG_MAX_BYTES) return;
-		fs.appendFileSync(logFile, chunk, "utf8");
-	} catch {
-		// Best-effort log write
-	}
-}
-
-export function readLogTail(logFile: string, maxBytes = 16_384): string {
-	const capped = Math.min(Math.max(256, maxBytes), 51_200);
-	if (!fs.existsSync(logFile)) return "(no log file)";
-	const stat = fs.statSync(logFile);
-	if (stat.size === 0) return "(empty log)";
-	const start = Math.max(0, stat.size - capped);
-	const fd = fs.openSync(logFile, "r");
-	try {
-		const buf = Buffer.alloc(stat.size - start);
-		fs.readSync(fd, buf, 0, buf.length, start);
-		const prefix = start > 0 ? `[showing last ${buf.length} of ${stat.size} bytes]\n` : "";
-		return prefix + buf.toString("utf8");
-	} finally {
-		fs.closeSync(fd);
-	}
-}
-
-/** Pure mapping from a pi-coding-agent session event to a ProgressEvent. */
-export function mapSessionEventToProgress(event: unknown, lastAssistantText?: string): ProgressEvent | null {
-	if (!event || typeof event !== "object") return null;
-	const e = event as Record<string, unknown>;
-	const type = typeof e.type === "string" ? e.type : "";
-	if (!type) return null;
-	switch (type) {
-		case "agent_start": case "turn_start": case "message_start": case "agent_end": case "turn_end":
-			return { type };
-		case "message_update": {
-			const ae = (event as { assistantMessageEvent?: { type?: string; delta?: string; text?: string; thinking?: string } }).assistantMessageEvent;
-			return { type, assistantMessageEvent: ae, text: ae?.type === "text_delta" && typeof ae.delta === "string" ? ae.delta : typeof ae?.text === "string" ? ae.text : undefined };
-		}
-		case "message_end": {
-			const message = (event as { message?: { role?: string; content?: unknown } }).message;
-			const txt = lastAssistantText || (message ? extractAssistantText([message]) : "");
-			return { type, assistantText: txt || undefined, message: message as ProgressEvent["message"] };
-		}
-		case "tool_execution_start":
-			return { type, toolCallId: String(e.toolCallId ?? ""), toolName: String(e.toolName ?? ""), args: e.args, parentToolCallId: e.parentToolCallId ? String(e.parentToolCallId) : undefined };
-		case "tool_execution_update":
-			return { type, toolCallId: String(e.toolCallId ?? ""), toolName: String(e.toolName ?? ""), args: e.args, partialResult: e.partialResult, parentToolCallId: e.parentToolCallId ? String(e.parentToolCallId) : undefined };
-		case "tool_execution_end":
-			return { type, toolCallId: String(e.toolCallId ?? ""), toolName: String(e.toolName ?? ""), isError: e.isError === true, durationMs: typeof e.durationMs === "number" ? e.durationMs : undefined, result: e.result, parentToolCallId: e.parentToolCallId ? String(e.parentToolCallId) : undefined };
-		case "auto_retry_start":
-			return { type, attempt: typeof e.attempt === "number" ? e.attempt : undefined, maxAttempts: typeof e.maxAttempts === "number" ? e.maxAttempts : undefined, delayMs: typeof e.delayMs === "number" ? e.delayMs : undefined, errorMessage: typeof e.errorMessage === "string" ? e.errorMessage : undefined };
-		case "auto_retry_end":
-			return { type, success: e.success === true, attempt: typeof e.attempt === "number" ? e.attempt : undefined };
-		case "compaction_start":
-			return { type, reason: typeof e.reason === "string" ? e.reason : undefined };
-		case "compaction_end":
-			return { type, aborted: e.aborted === true, willRetry: e.willRetry === true };
-		default:
-			return null;
-	}
-}
-
-/** Note appended to sync single/resume results when the call returned early (child still running). */
-export function syncEarlyReturnNote(run: RunRecord): string {
-	if (run.status === "waiting_reply") return "Note: this call returned early because the child is waiting for your reply. It continues in the background once you reply, and you will be woken on completion. Do not relaunch a duplicate.";
-	if (run.status !== "running") return "";
-	return "Note: this call returned early due to a suspected stall; the child KEEPS RUNNING in the background and you will be woken on completion. Do not relaunch a duplicate (resume/status will show it running).";
-}
-
-/** Note appended to a sync-parallel early return. */
-export function syncParallelEarlyReturnNote(groupId: string, queued: number, runs: readonly RunRecord[]): string {
-	if (!runs.some(isActive)) return "";
-	const reason = runs.some((r) => r.status === "waiting_reply")
-		? "a child is waiting for your reply (reply with subagent_manage)"
-		: "of a suspected stall";
-	return `Note: this call returned early because ${reason}. Unfinished tasks KEEP RUNNING in the background; do not relaunch duplicates. ${queued} task(s) still queued behind maxConc; a batch wake for group ${groupId} follows when all tasks in the group finish.`;
-}
-
-/** Note for parallel tasks dropped from the queue by a group stop / stopAll. */
-export function cancelledTasksNote(cancelled: number): string {
-	return cancelled > 0 ? `${cancelled} queued task(s) cancelled by stop; never launched.` : "";
-}
-
-function needsExtensionTools(tools: readonly string[] | undefined): boolean {
-	if (!tools || tools.length === 0) return false;
-	return tools.some((t) => !BUILTIN_TOOLS.has(t));
-}
-
-function inheritParentProviders(
-	targetRuntime: {
-		getRegisteredProviderIds(): readonly string[];
-		registerNativeProvider(provider: unknown): void;
-		registerProvider(id: string, config: unknown): void;
-	},
-	parentCtx: ExtensionContext | undefined,
-): void {
-	const reg = parentCtx?.modelRegistry;
-	if (!reg) return;
-	const existing = new Set(targetRuntime.getRegisteredProviderIds());
-	for (const id of reg.getRegisteredProviderIds()) {
-		if (existing.has(id)) continue;
-		const native = reg.getRegisteredNativeProvider(id);
-		if (native) {
-			targetRuntime.registerNativeProvider(native);
-			continue;
-		}
-		const cfg = reg.getRegisteredProviderConfig(id);
-		if (cfg) {
-			targetRuntime.registerProvider(id, cfg);
-		}
-	}
-}
-
-/** Error of a finished assistant message whose model call failed, else undefined. */
-export function assistantFailure(message: unknown): string | undefined {
-	const m = message as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
-	if (m?.role !== "assistant" || (m.stopReason !== "error" && m.stopReason !== "aborted")) return undefined;
-	return m.errorMessage || (m.stopReason === "aborted" ? "model call aborted" : "model call failed");
-}
-
-export async function defaultChildSessionFactory(input: ChildSessionFactoryInput): ReturnType<ChildSessionFactory> {
-	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta, onProgress } = input;
-	const agentDir = getAgentDir();
-	const loadExtensions = needsExtensionTools(agent.tools);
-
-	const services = await createAgentSessionServices({
-		cwd,
-		agentDir,
-		resourceLoaderOptions: {
-			noExtensions: !loadExtensions,
-			noSkills: !agent.inheritSkills,
-			noPromptTemplates: true,
-			noThemes: true,
-			noContextFiles: !agent.inheritProjectContext,
-			systemPrompt: agent.systemPrompt || undefined,
-		},
-	});
-
-	inheritParentProviders(services.modelRuntime as unknown as Parameters<typeof inheritParentProviders>[0], parentCtx);
-
-	const parsedSpec = parseModelSpec(run.modelSpec ?? agent.model);
-	const thinkingLevel: ThinkingLevel | undefined = run.thinking ?? parsedSpec.thinking ?? agent.thinking;
-
-	let resolvedModel = parentCtx?.model;
-	if (parsedSpec.modelId) {
-		const candidates = services.modelRuntime.getAllModels(parsedSpec.provider);
-		const exact = candidates.find((m) => m.id === parsedSpec.modelId && "maxTokens" in m);
-		if (!exact || !("maxTokens" in exact)) {
-			throw new Error(`Unknown model "${run.modelSpec ?? agent.model}" for agent "${agent.name}".`);
-		}
-		resolvedModel = exact;
-	}
-
-	const sessionManager = SessionManager.open(sessionFile);
-	const toolList = agent.tools ? [...agent.tools] : undefined;
-	if (toolList && !toolList.includes("contact_supervisor")) {
-		toolList.push("contact_supervisor");
-	}
-
-	const { session } = await createAgentSessionFromServices({
-		services,
-		sessionManager,
-		model: resolvedModel,
-		thinkingLevel,
-		tools: toolList,
-		excludeTools: ["subagent", "subagent_manage"],
-		customTools: [contactSupervisorTool],
-	});
-
-	let lastAssistantText = "";
-	let lastFailure: string | undefined; // from the latest assistant message, so a successful retry clears it
-	const unsubscribe = session.subscribe((event) => {
-		try {
-			if (event.type === "message_update") {
-				const ae = event.assistantMessageEvent;
-				if (ae.type === "text_delta") onTextDelta(ae.delta);
-			} else if (event.type === "message_end" && event.message.role === "assistant") {
-				lastAssistantText = extractAssistantText([event.message]) || lastAssistantText;
-				lastFailure = assistantFailure(event.message);
-			}
-			const mapped = mapSessionEventToProgress(event, lastAssistantText);
-			if (mapped) onProgress(mapped);
-		} catch {
-			// Progress reporting must never break the child session
-		}
-	});
-
-	const handle: RunSessionHandle = {
-		prompt: (text) => session.prompt(text),
-		steer: async (text) => {
-			await session.steer(text);
-		},
-		abort: () => session.abort(),
-		dispose: () => {
-			unsubscribe();
-			session.dispose();
-		},
-	};
-
+function newRun(id: string, task: SingleTaskInput, baseCwd: string, fields: Partial<RunRecord> & { agent: string }): RunRecord {
 	return {
-		handle,
-		getFinalText: () => lastAssistantText || extractAssistantText(session.messages),
-		getFailure: () => (lastFailure === undefined ? undefined : { error: lastFailure, partialText: lastAssistantText }),
+		id,
+		label: (task.label || `${fields.agent} task`).slice(0, 60),
+		task: task.task,
+		cwd: path.resolve(baseCwd, task.cwd ?? "."),
+		modelSpec: task.model,
+		status: "running",
+		async: true,
+		startedAt: Date.now(),
+		logFile: path.join(baseCwd, ".pi", "subagents", `${id}.log`),
+		output: "",
+		toolCalls: 0,
+		...fields,
 	};
 }
 
@@ -436,116 +111,9 @@ export class SubagentManager {
 	private sendBatchWake(groupId: string, runs: readonly RunRecord[], cancelled: number): void {
 		const note = cancelled > 0 ? `\n\n${cancelledTasksNote(cancelled)}` : "";
 		this.callbacks.onWake?.(
-			`<subagent-batch-complete groupId="${groupId}" count="${runs.length}">\n${this.formatResults(runs.filter(Boolean))}${note}\n</subagent-batch-complete>`,
+			`<subagent-batch-complete groupId="${groupId}" count="${runs.length}">\n${formatResults(runs.filter(Boolean))}${note}\n</subagent-batch-complete>`,
 			{ groupId, count: runs.length },
 		);
-	}
-
-	bumpProgress(run: RunRecord, now = Date.now()): void {
-		run.stalledReport = undefined; // it described a quiet run
-		if (!run.progress) run.progress = makeRunProgress(now);
-		run.progress.lastProgressAt = now;
-		run.progress.progressSeq += 1;
-	}
-
-	applyProgress(run: RunRecord, ev: ProgressEvent, now = Date.now()): void {
-		run.stalledReport = undefined; // it described a quiet run
-		if (!run.progress) run.progress = makeRunProgress(now);
-		const p = run.progress;
-		p.lastProgressAt = now;
-		p.progressSeq += 1;
-		const type = ev.type;
-		let phase: ProgressPhase | undefined;
-		const toolName = ev.toolName || "tool";
-		switch (type) {
-			case "agent_start": case "turn_start": case "message_start":
-				phase = p.inFlight.size > 0 ? "tool" : "llm"; break;
-			case "message_update": {
-				phase = p.inFlight.size > 0 ? "tool" : "llm";
-				const txt = typeof ev.text === "string" ? ev.text : ev.assistantMessageEvent?.delta;
-				// text deltas are logged via onTextDelta in factory; here just track phase/excerpt
-				if (typeof txt === "string" && txt && ev.assistantMessageEvent?.type !== "thinking_delta") {
-					p.lastAssistantExcerpt = (p.lastAssistantExcerpt + txt).slice(-1000);
-				}
-				break;
-			}
-			case "message_end": {
-				// A finished user/tool-result message is followed by a model call; only an assistant message ends one.
-				phase = p.inFlight.size > 0 ? "tool" : ev.message?.role && ev.message.role !== "assistant" ? "llm" : "idle";
-				let txt = typeof ev.assistantText === "string" ? ev.assistantText : "";
-				if (!txt && ev.message) txt = extractAssistantText([ev.message]);
-				if (txt) p.lastAssistantExcerpt = txt.slice(-1000);
-				break;
-			}
-			case "agent_end": case "turn_end":
-				phase = p.inFlight.size > 0 ? "tool" : "idle"; break;
-			case "tool_execution_start": {
-				phase = "tool";
-				const id = ev.toolCallId ?? toolName;
-				const argsFull = stringifyArgs(ev.args);
-				const entry: InFlightTool = { toolCallId: id, name: toolName, argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
-				p.inFlight.set(entry.toolCallId, entry);
-				run.toolCalls += 1;
-				run.lastActivity = entry.argsExcerpt ? `${entry.name} ${entry.argsExcerpt}` : entry.name;
-				appendLogBounded(run.logFile, `\n[tool] ${run.lastActivity}\n`);
-				break;
-			}
-			case "tool_execution_update": {
-				phase = "tool";
-				const id = ev.toolCallId ?? toolName;
-				let entry = p.inFlight.get(id);
-				if (!entry) {
-					const argsFull = stringifyArgs(ev.args);
-					entry = { toolCallId: id, name: toolName, argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
-					p.inFlight.set(id, entry);
-				} else {
-					if (ev.args !== undefined) { entry.argsFull = stringifyArgs(ev.args); entry.argsExcerpt = summarizeArgs60(entry.argsFull); }
-					if (ev.parentToolCallId) entry.parentToolCallId = ev.parentToolCallId;
-				}
-				entry.lastUpdateAt = now;
-				if (ev.partialResult !== undefined) {
-					const text = extractPartialText(ev.partialResult);
-					entry.outputTail = text.slice(-2000);
-				}
-				break;
-			}
-			case "tool_execution_end": {
-				const id = ev.toolCallId ?? toolName;
-				const entry = p.inFlight.get(id);
-				p.inFlight.delete(id);
-				const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : entry ? now - entry.startedAt : 0;
-				p.history.push({ name: entry?.name ?? toolName, argsExcerpt: entry?.argsExcerpt ?? "", durationMs, isError: ev.isError === true });
-				if (p.history.length > 8) p.history = p.history.slice(-8);
-				phase = p.inFlight.size > 0 ? "tool" : "idle";
-				break;
-			}
-			case "auto_retry_start": {
-				phase = "retry_backoff";
-				const delayMs = typeof ev.delayMs === "number" ? ev.delayMs : 0;
-				p.quietUntil = now + delayMs;
-				p.lastRetry = { attempt: ev.attempt ?? 0, maxAttempts: ev.maxAttempts ?? 0, delayMs, errorMessage: ev.errorMessage ?? "" };
-				break;
-			}
-			case "auto_retry_end":
-				phase = ev.success ? "llm" : "idle";
-				p.quietUntil = undefined;
-				break;
-			case "compaction_start":
-				phase = "compaction"; break;
-			case "compaction_end":
-				phase = "idle"; p.quietUntil = undefined; break;
-		}
-		if (phase) p.phase = phase;
-		if (type === "message_update" || type === "tool_execution_start" || type === "tool_execution_update") p.quietUntil = undefined;
-		// Derived display: most recent in-flight tool
-		if (p.inFlight.size > 0) {
-			let latest: InFlightTool | undefined;
-			for (const t of p.inFlight.values()) if (!latest || t.lastUpdateAt >= latest.lastUpdateAt) latest = t;
-			if (latest) run.currentTool = latest.argsExcerpt ? `${latest.name} ${latest.argsExcerpt}` : latest.name;
-		} else if (type === "tool_execution_end") {
-			run.currentTool = undefined;
-		}
-		if (type !== "message_update") this.notifyChange();
 	}
 
 	listAgents(cwd: string): AgentDef[] {
@@ -607,7 +175,7 @@ export class SubagentManager {
 					}
 					signal?.addEventListener("abort", onAbort, { once: true });
 
-					this.bumpProgress(run);
+					bumpProgress(run);
 					run.status = "waiting_reply";
 					run.pendingQuestion = {
 						reason,
@@ -616,7 +184,7 @@ export class SubagentManager {
 						resolve: (ans) => {
 							signal?.removeEventListener("abort", onAbort);
 							run.pendingQuestion = undefined;
-							this.bumpProgress(run);
+							bumpProgress(run);
 							run.status = "running";
 							this.notifyChange();
 							resolve(ans);
@@ -663,31 +231,14 @@ export class SubagentManager {
 	}
 
 	/** Launch one parallel task. A launch error becomes a failed run, so it reaches the batch result without losing the other tasks. */
-	private async launchMember(task: SingleTaskInput, groupId: string, parentCtx: ExtensionContext | undefined, baseCwd: string): Promise<RunRecord> {
+	private async launchMember(task: SingleTaskInput, groupId: string, parentBlocked: boolean, baseCwd: string): Promise<RunRecord> {
 		try {
-			return await this.launchSingle({ ...task, async: true, groupId, suppressWake: true }, parentCtx, baseCwd);
+			return await this.launchSingle({ ...task, async: true, groupId, parentBlocked, suppressWake: true }, baseCwd);
 		} catch (err) {
-			const id = shortId();
 			const now = Date.now();
-			const run: RunRecord = {
-				id,
-				agent: task.agent,
-				label: (task.label || `${task.agent} task`).slice(0, 60),
-				task: task.task,
-				cwd: path.resolve(baseCwd, task.cwd ?? "."),
-				modelSpec: task.model,
-				status: "failed",
-				async: true,
-				startedAt: now,
-				endedAt: now,
-				logFile: path.join(baseCwd, ".pi", "subagents", `${id}.log`),
-				output: "",
-				error: `launch failed: ${err instanceof Error ? err.message : String(err)}`,
-				groupId,
-				toolCalls: 0,
-			};
+			const run = newRun(shortId(), task, baseCwd, { agent: task.agent, status: "failed", startedAt: now, endedAt: now, groupId, error: `launch failed: ${err instanceof Error ? err.message : String(err)}` });
 			run.donePromise = Promise.resolve(run);
-			this.runs.set(id, run);
+			this.runs.set(run.id, run);
 			appendLogBounded(run.logFile, `[error] ${run.error}\n`);
 			this.notifyChange();
 			return run;
@@ -711,8 +262,7 @@ export class SubagentManager {
 	}
 
 	async launchSingle(
-		input: SingleTaskInput & { async: boolean; groupId?: string; suppressWake?: boolean },
-		parentCtx: ExtensionContext | undefined,
+		input: SingleTaskInput & { async: boolean; groupId?: string; suppressWake?: boolean; parentBlocked?: boolean },
 		baseCwd: string,
 		signal?: AbortSignal,
 	): Promise<RunRecord> {
@@ -720,50 +270,30 @@ export class SubagentManager {
 		const agent = this.requireAgent(input.agent, this.listAgents(baseCwd));
 
 		const id = shortId();
-		const targetCwd = input.cwd ? path.resolve(baseCwd, input.cwd) : baseCwd;
-		const subDir = path.join(baseCwd, ".pi", "subagents");
-		const sessionsDir = path.join(subDir, "sessions");
-		fs.mkdirSync(sessionsDir, { recursive: true });
-
-		const logFile = path.join(subDir, `${id}.log`);
-		const sessionFile = path.join(sessionsDir, `${id}.jsonl`);
-
-		let worktree = undefined;
-		let effectiveCwd = targetCwd;
-		if (input.worktree) {
-			worktree = createWorktree(targetCwd, id);
-			effectiveCwd = worktree.path;
-		}
-
-		const parsedOverride = parseModelSpec(input.model);
-		const run: RunRecord = {
-			id,
+		const run = newRun(id, input, baseCwd, {
 			agent: agent.name,
-			label: (input.label || `${agent.name} task`).slice(0, 60),
-			task: input.task,
-			cwd: effectiveCwd,
-			modelSpec: input.model ?? agent.model,
-			thinking: parsedOverride.thinking ?? normalizeThinking(agent.thinking),
-			status: "running",
 			async: input.async,
-			startedAt: Date.now(),
-			sessionFile,
-			logFile,
-			output: "",
-			worktree,
+			modelSpec: input.model ?? agent.model,
+			thinking: parseModelSpec(input.model).thinking ?? normalizeThinking(agent.thinking),
 			groupId: input.groupId,
-			toolCalls: 0,
+			parentBlocked: input.parentBlocked ?? !input.async,
 			progress: makeRunProgress(),
 			generation: 0,
-			parentBlocked: !input.async,
-		};
+		});
+		const sessionsDir = path.join(path.dirname(run.logFile), "sessions");
+		fs.mkdirSync(sessionsDir, { recursive: true });
+		run.sessionFile = path.join(sessionsDir, `${id}.jsonl`);
+		if (input.worktree) {
+			run.worktree = createWorktree(run.cwd, id);
+			run.cwd = run.worktree.path;
+		}
 
 		this.runs.set(id, run);
-		appendLogBounded(logFile, `# subagent ${id} (${agent.name}) cwd=${effectiveCwd}\n# task: ${input.task}\n\n`);
+		appendLogBounded(run.logFile, `# subagent ${id} (${agent.name}) cwd=${run.cwd}\n# task: ${input.task}\n\n`);
 		this.notifyChange();
 		this.watchdogHooks?.ensureStarted();
 
-		const execPromise = this.executeRun(run, agent, false, input.task, parentCtx, input.suppressWake ?? false);
+		const execPromise = this.executeRun(run, agent, false, input.task, input.suppressWake ?? false);
 		run.donePromise = execPromise;
 
 		if (!input.async) await this.waitSync(run, signal);
@@ -774,7 +304,6 @@ export class SubagentManager {
 		idOrPrefix: string,
 		message: string,
 		isAsync: boolean,
-		parentCtx: ExtensionContext | undefined,
 		baseCwd: string,
 		signal?: AbortSignal,
 	): Promise<RunRecord> {
@@ -802,7 +331,7 @@ export class SubagentManager {
 		run.progress.inFlight.clear();
 		run.progress.quietUntil = undefined;
 		run.progress.phase = "idle";
-		this.bumpProgress(run);
+		bumpProgress(run);
 		run.status = "running";
 		run.startedAt = Date.now(); // durations describe this resume, not the idle time since the first launch
 		run.endedAt = undefined;
@@ -816,7 +345,7 @@ export class SubagentManager {
 		this.detachSignals.delete(run.id);
 		this.zombieSignals.delete(run.id);
 		this.watchdogHooks?.ensureStarted();
-		const execPromise = this.executeRun(run, agent, true, message, parentCtx, false);
+		const execPromise = this.executeRun(run, agent, true, message, false);
 		run.donePromise = execPromise;
 
 		if (!isAsync) await this.waitSync(run, signal);
@@ -828,7 +357,6 @@ export class SubagentManager {
 		agent: AgentDef,
 		isResume: boolean,
 		promptText: string,
-		parentCtx: ExtensionContext | undefined,
 		suppressWake: boolean,
 	): Promise<RunRecord> {
 		// Each resume bumps the generation. If an older executeRun finishes late, it must not touch the record.
@@ -843,7 +371,7 @@ export class SubagentManager {
 				cwd: run.cwd,
 				sessionFile: run.sessionFile!,
 				resume: isResume,
-				parentCtx,
+				parentCtx: this.callbacks.getParentCtx?.(),
 				contactSupervisorTool: this.buildContactSupervisorTool(run, gen),
 				onTextDelta: (delta) => { if (isCurrent()) appendLogBounded(run.logFile, delta); },
 				onProgress: (ev) => {
@@ -852,7 +380,8 @@ export class SubagentManager {
 					if (ev.type === "agent_start" && isStopped()) {
 						void handle?.abort().catch(() => {});
 					}
-					this.applyProgress(run, ev);
+					applyProgress(run, ev);
+					if (ev.type !== "message_update") this.notifyChange();
 				},
 			});
 			handle = created.handle;
@@ -914,7 +443,6 @@ export class SubagentManager {
 	async launchParallel(
 		tasks: readonly SingleTaskInput[],
 		isAsync: boolean,
-		parentCtx: ExtensionContext | undefined,
 		baseCwd: string,
 		signal?: AbortSignal,
 	): Promise<{ groupId: string; runs: RunRecord[]; queued: number; cancelled: number }> {
@@ -925,95 +453,55 @@ export class SubagentManager {
 
 		const groupId = `grp-${shortId()}`;
 		const maxConc = Math.max(1, Number(process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY ?? String(DEFAULT_CONCURRENCY)));
-		const runs: RunRecord[] = new Array(tasks.length);
-		let detached = false;
+		const runs: RunRecord[] = new Array(tasks.length); // sparse until every task has launched
 		const group = { cancelled: false, queued: tasks.length };
 		this.groups.set(groupId, group);
-		const cancelledCount = () => (group.cancelled ? group.queued : 0);
-
-		const runAll = async () => {
-			let nextIdx = 0;
-			const workers = Array.from({ length: Math.min(maxConc, tasks.length) }, async () => {
-				while (nextIdx < tasks.length && !group.cancelled) {
-					const idx = nextIdx++;
-					group.queued -= 1;
-					const t = tasks[idx]!;
-					const r = await this.launchMember(t, groupId, parentCtx, baseCwd);
-					runs[idx] = r;
-					if (!detached) r.parentBlocked = true;
-					await this.waitSettled(r);
-				}
-			});
-			try {
-				await Promise.all(workers);
-			} finally {
-				this.groups.delete(groupId);
-			}
+		let parentBlocked = !isAsync;
+		let nextIdx = 0;
+		const launchNext = async (): Promise<RunRecord | undefined> => {
+			if (nextIdx >= tasks.length || group.cancelled) return undefined;
+			const idx = nextIdx++;
+			group.queued -= 1;
+			return (runs[idx] = await this.launchMember(tasks[idx]!, groupId, parentBlocked, baseCwd));
 		};
 
-		if (isAsync) {
-			// Launch first batch immediately so IDs are available right away
-			const initial = Math.min(maxConc, tasks.length);
-			for (let i = 0; i < initial; i++) {
-				const t = tasks[i]!;
-				group.queued -= 1;
-				runs[i] = await this.launchMember(t, groupId, parentCtx, baseCwd);
-			}
-			let nextIdx = initial;
-			const finishBatch = async () => {
-				const slots = Array.from({ length: initial }, async (_, slotIdx) => {
-					await this.waitSettled(runs[slotIdx]!);
-					while (nextIdx < tasks.length && !group.cancelled) {
-						const idx = nextIdx++;
-						group.queued -= 1;
-						const t = tasks[idx]!;
-						runs[idx] = await this.launchMember(t, groupId, parentCtx, baseCwd);
-						await this.waitSettled(runs[idx]!);
-					}
-				});
-				try {
-					await Promise.all(slots);
-				} finally {
-					this.groups.delete(groupId);
-				}
-				this.sendBatchWake(groupId, runs, cancelledCount());
-			};
-			void finishBatch();
-			return { groupId, runs: runs.filter(Boolean), queued: group.queued, cancelled: 0 };
-		}
-
-		const runAllPromise = runAll();
-		let removeListener: (() => void) | undefined;
-		const detachPromise = new Promise<RunRecord>((resolve) => {
-			removeListener = this.onDetach((run) => {
-				if (run.groupId === groupId) resolve(run);
-			});
+		let removeListener!: () => void;
+		const detached = new Promise<void>((resolve) => {
+			removeListener = this.onDetach((run) => { if (run.groupId === groupId) resolve(); });
 		});
-		const release = this.stopOnAbort(signal, groupId);
-		const raced = await Promise.race([
-			runAllPromise.then(() => null as RunRecord | null),
-			detachPromise,
-		]);
-		removeListener?.();
-		release();
-		if (raced) {
-			detached = true;
-			for (const r of runs) { if (r) { r.async = true; r.parentBlocked = false; } }
-			const launched = runs.filter(Boolean);
-			const queued = group.cancelled ? 0 : group.queued;
-			const pending = queued > 0 || launched.some(isActive);
-			// Nothing left to wait for (e.g. the last member became a zombie): this result is final, no batch wake.
-			if (pending) void runAllPromise.then(() => this.sendBatchWake(groupId, runs, cancelledCount())).catch(() => {});
-			return { groupId, runs: launched, queued, cancelled: cancelledCount() };
+		// The first batch launches before returning so its ids are available right away.
+		const first: (RunRecord | undefined)[] = [];
+		for (let i = 0; i < Math.min(maxConc, tasks.length); i++) first.push(await launchNext());
+		const finished = Promise.all(first.map(async (run) => {
+			for (let r = run; r; r = await launchNext()) await this.waitSettled(r);
+		})).finally(() => { this.groups.delete(groupId); });
+
+		const result = () => ({
+			groupId,
+			runs: runs.filter(Boolean),
+			queued: group.cancelled ? 0 : group.queued,
+			cancelled: group.cancelled ? group.queued : 0,
+		});
+		if (!isAsync) {
+			const release = this.stopOnAbort(signal, groupId);
+			await Promise.race([finished, detached]);
+			release();
+			parentBlocked = false;
+			for (const r of result().runs) { r.async = true; r.parentBlocked = false; }
 		}
-		return { groupId, runs: runs.filter(Boolean), queued: 0, cancelled: cancelledCount() };
+		removeListener();
+		// A sync call that has nothing left to wait for returns the final result; otherwise a batch wake follows.
+		if (isAsync || result().queued > 0 || runs.some(isActive)) {
+			void finished.then(() => this.sendBatchWake(groupId, runs, result().cancelled));
+		}
+		return result();
 	}
 
 	async steerRun(idOrPrefix: string, message: string): Promise<string> {
 		const run = this.resolveRun(idOrPrefix);
 		if (!run) throw new Error(`Unknown run ID "${idOrPrefix}".`);
 		if (!run.session || run.status !== "running") {
-			return `Run ${run.id} is ${run.status}; cannot steer (running only).\n${this.formatCompactResult(run)}`;
+			return `Run ${run.id} is ${run.status}; cannot steer (running only).\n${formatCompactResult(run)}`;
 		}
 		await run.session.steer(message);
 		appendLogBounded(run.logFile, `\n[steer] ${message}\n`);
@@ -1109,42 +597,7 @@ export class SubagentManager {
 		return cleanupWorktree(run.worktree, deleteBranch);
 	}
 
-	/** Several runs' results sharing one INLINE_OUTPUT_MAX output budget (floor MULTI_OUTPUT_MIN each). */
-	formatResults(runs: readonly RunRecord[]): string {
-		const perRun = runs.length > 1 ? Math.max(MULTI_OUTPUT_MIN, Math.floor(INLINE_OUTPUT_MAX / runs.length)) : INLINE_OUTPUT_MAX;
-		return runs.map((r) => this.formatCompactResult(r, perRun)).join("\n\n---\n\n");
-	}
-
-	formatCompactResult(run: RunRecord, maxOutput = INLINE_OUTPUT_MAX): string {
-		const dur = ((run.endedAt ?? Date.now()) - run.startedAt) / 1000;
-		const header = `[${run.id}] ${run.agent} (${run.status}, ${dur.toFixed(1)}s)`;
-		const lines = [header];
-		if (run.pendingQuestion) {
-			lines.push(`Question (${run.pendingQuestion.reason}): ${run.pendingQuestion.question}`);
-			lines.push(`Reply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })`);
-		}
-		if (run.error) lines.push(`Error: ${run.error}`);
-		if (run.zombie) {
-			lines.push(isUnwinding(run)
-				? "zombie: abort requested but tool did not acknowledge; run marked stopped"
-				: "zombie: hung tool has since exited; resume and cleanup are available");
-		}
-		if (run.stalledReport) lines.push(run.stalledReport);
-		if (run.status === "running" && run.progress) {
-			const now = Date.now();
-			const p = run.progress;
-			lines.push(`phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
-			for (const t of p.inFlight.values()) {
-				lines.push(`in-flight: ${t.name} ${t.argsFull.slice(0, 200)} (elapsed ${formatDurationMs(now - t.startedAt)}, idle ${formatDurationMs(now - t.lastUpdateAt)})`);
-				if (t.outputTail) lines.push(`tail: ${t.outputTail.slice(-300).replace(/\s+/g, " ")}`);
-			}
-		}
-		if (run.output) lines.push(truncateInline(run.output, run.logFile, run.id, maxOutput));
-		if (run.worktreeSummary) lines.push(`Worktree:\n${run.worktreeSummary}`);
-		return lines.join("\n");
-	}
-
 	private formatWakeMessage(run: RunRecord): string {
-		return `<subagent-complete id="${run.id}" agent="${run.agent}" status="${run.status}">\n${this.formatCompactResult(run)}\n</subagent-complete>`;
+		return `<subagent-complete id="${run.id}" agent="${run.agent}" status="${run.status}">\n${formatCompactResult(run)}\n</subagent-complete>`;
 	}
 }

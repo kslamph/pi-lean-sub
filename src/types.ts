@@ -83,7 +83,6 @@ export interface WatchdogRunState {
 	episode: number;
 	reports: number;
 	nextCheckAt: number;
-	inFlight: boolean;
 	unknownCount: number;
 }
 
