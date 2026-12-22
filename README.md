@@ -90,6 +90,14 @@ Bounded stop:
 
 The watchdog reports; the main session verifies (`status`/`logs`) and decides whether to wait, stop, resume, or relaunch. Watchdog call errors are caught and timed out inside the watchdog.
 
+## Reload
+
+Subagents keep running across `/reload`. Running tasks, queued parallel tasks, pending questions, and finished runs (for `status` and `resume`) carry over; wakes that arrive during the reload are delivered afterwards.
+
+- If the reload also updated pi-lean-sub, unfinished runs are stopped and the main session is told which ones.
+- If the extension fails to load, its runs are stopped after 60 s.
+- `/new`, `/resume`, `/fork`, and quitting stop all runs.
+
 ## Built-in Agents
 
 `worker`, `reviewer`, `oracle`, `researcher` — concise prompts (~400–650 chars each). Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.
@@ -111,7 +119,7 @@ Measured by `npm test` (description + JSON schema + `promptSnippet`):
 | Bundled skills in `<skills>` | 2 skills, 448 chars (+9,181 if read) | **0** |
 | `before_agent_start` injection | `advertised_subagents` + `active_subagents` | **0** |
 | Runtime dependencies | 5 (`acorn`, `jiti`, `undici`, `yaml`, `@js-temporal/polyfill`) | **0** |
-| Codebase size | 349 JS files / 4.1 MB bundle | **9 TS files** |
+| Codebase size | 349 JS files / 4.1 MB bundle | **15 TS files** |
 
 ## Development
 

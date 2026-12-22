@@ -3,7 +3,8 @@ import { loadWatchdogConfig } from "./agents.ts";
 import type { ChildSessionFactory } from "./child-session.ts";
 import { cancelledTasksNote, formatCompactResult, formatResults, formatRunLine, syncEarlyReturnNote, syncParallelEarlyReturnNote } from "./format.ts";
 import { readLogTail } from "./run-log.ts";
-import { SubagentManager } from "./runner.ts";
+import { claimAfterReload, parkForReload } from "./reload.ts";
+import { SubagentManager, type RunnerCallbacks } from "./runner.ts";
 import { formatWatchdogState, Watchdog, type WatchdogCompleteFn, type WatchdogOptions } from "./watchdog.ts";
 import {
 	SUBAGENT_DESCRIPTION,
@@ -114,23 +115,39 @@ export function registerLeanSubagents(
 		}
 	};
 
-	const manager = new SubagentManager({
-		factory: options?.factory,
-		agentDir: options?.agentDir,
-		callbacks: {
-			onStateChange: () => updateUi(),
-			onWake: (content, details) => sendWake(content, details),
-			getParentCtx: () => lastCtx,
-		},
-	});
-
-	const watchdog = new Watchdog(manager, {
+	const callbacks: RunnerCallbacks = {
+		onStateChange: () => updateUi(),
+		onWake: sendWake,
+		getParentCtx: () => lastCtx,
+	};
+	const createWatchdog = () => new Watchdog(manager, {
 		getConfig: options?.watchdog?.getConfig ?? (() => loadWatchdogConfig(options?.agentDir)),
 		getRegistry: options?.watchdog?.getRegistry ?? (() => capturedRegistry),
 		completeFn: options?.watchdog?.completeFn,
-		onWake: (msg, details) => sendWake(msg, details),
+		onWake: sendWake,
 		notify: (msg) => { try { if (lastCtx?.hasUI) lastCtx.ui.notify(msg, "warning"); } catch {} },
 	});
+	let manager = new SubagentManager({ factory: options?.factory, agentDir: options?.agentDir, callbacks });
+	let watchdog = createWatchdog();
+
+	/** After /reload, continue with the runs of the previous extension instance. */
+	const adoptRuns = (ctx: ExtensionContext): void => {
+		const parked = claimAfterReload<SubagentManager>(ctx);
+		if (!parked) return;
+		if ("stop" in parked) {
+			void parked.stop().then((ids) => {
+				if (ids.length === 0) return;
+				sendWake(`<subagents-stopped ids="${ids.join(",")}">\npi-lean-sub was updated by /reload, so its unfinished subagents and queued tasks were stopped; their ids no longer work. Relaunch what is still needed.\n</subagents-stopped>`, { runIds: ids });
+			});
+			return;
+		}
+		watchdog.stop();
+		manager = parked.manager;
+		for (const run of manager.listRuns()) run.watchdog = undefined; // its last report may not have been sent
+		watchdog = createWatchdog();
+		if (manager.listRuns().some(isActive)) watchdog.ensureStarted();
+		manager.attach(callbacks);
+	};
 
 	const watchdogLine = (): string => formatWatchdogState(watchdog.getState());
 
@@ -412,19 +429,26 @@ export function registerLeanSubagents(
 		},
 	});
 
-	pi.on("session_start", (_ev, ctx) => {
+	pi.on("session_start", (ev, ctx) => {
 		lastCtx = ctx; captureRegistry(ctx);
+		if (ev.reason === "reload") adoptRuns(ctx);
 		updateUi(ctx);
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (ev, ctx) => {
 		disposed = true;
 		stopRefreshTimer();
 		watchdog.stop();
+		if (ev.reason === "reload" && manager.listRuns().length > 0) {
+			const parked = manager;
+			parked.suspend();
+			parkForReload(ctx, parked, () => parked.stopAll());
+			return;
+		}
 		await manager.stopAll();
 	});
 
-	return { manager, watchdog };
+	return { get manager() { return manager; }, get watchdog() { return watchdog; } };
 }
 
 export default function piLeanSubagents(pi: ExtensionAPI): void {

@@ -49,21 +49,24 @@ function newRun(id: string, task: SingleTaskInput, baseCwd: string, fields: Part
 
 interface Deferred { promise: Promise<void>; resolve: () => void }
 
+function newDeferred(): Deferred {
+	let resolve!: () => void;
+	const promise = new Promise<void>((res) => { resolve = res; });
+	return { promise, resolve };
+}
+
 function signalFor(signals: Map<string, Deferred>, runId: string): Deferred {
 	let signal = signals.get(runId);
-	if (!signal) {
-		let resolve!: () => void;
-		const promise = new Promise<void>((res) => { resolve = res; });
-		signal = { promise, resolve };
-		signals.set(runId, signal);
-	}
+	if (!signal) signals.set(runId, (signal = newDeferred()));
 	return signal;
 }
 
 export class SubagentManager {
 	private readonly runs = new Map<string, RunRecord>();
 	private readonly factory: ChildSessionFactory;
-	private readonly callbacks: RunnerCallbacks;
+	private callbacks: RunnerCallbacks;
+	/** Set between suspend() and attach(): wakes are held and queued tasks wait. */
+	private suspended?: Deferred & { wakes: Parameters<NonNullable<RunnerCallbacks["onWake"]>>[] };
 	private readonly agentDir?: string;
 	private watchdogHooks?: WatchdogHooks;
 	/** Per run: resolved when a sync caller must stop waiting for it although it has not finished. */
@@ -110,7 +113,7 @@ export class SubagentManager {
 
 	private sendBatchWake(groupId: string, runs: readonly RunRecord[], cancelled: number): void {
 		const note = cancelled > 0 ? `\n\n${cancelledTasksNote(cancelled)}` : "";
-		this.callbacks.onWake?.(
+		this.wake(
 			`<subagent-batch-complete groupId="${groupId}" count="${runs.length}">\n${formatResults(runs.filter(Boolean))}${note}\n</subagent-batch-complete>`,
 			{ groupId, count: runs.length },
 		);
@@ -131,6 +134,28 @@ export class SubagentManager {
 		if (exact) return exact;
 		const matches = [...this.runs.values()].filter((r) => r.id.startsWith(q));
 		return matches.length === 1 ? matches[0] : undefined;
+	}
+
+	/** Detach from an extension instance that is going away (/reload) while runs continue. */
+	suspend(): void {
+		this.callbacks = {};
+		this.watchdogHooks = undefined;
+		this.suspended = { ...newDeferred(), wakes: [] };
+	}
+
+	/** Continue under a new extension instance: deliver held wakes and launch waiting tasks. */
+	attach(callbacks: RunnerCallbacks): void {
+		this.callbacks = callbacks;
+		const held = this.suspended;
+		this.suspended = undefined;
+		held?.resolve();
+		for (const [message, details] of held?.wakes ?? []) this.wake(message, details);
+		this.notifyChange();
+	}
+
+	private wake(message: string, details: Record<string, unknown>): void {
+		if (this.suspended) this.suspended.wakes.push([message, details]);
+		else this.callbacks.onWake?.(message, details);
 	}
 
 	private notifyChange(): void {
@@ -157,7 +182,7 @@ export class SubagentManager {
 				appendLogBounded(run.logFile, `\n[contact_supervisor:${reason}] ${question}\n`);
 
 				if (reason === "progress_update") {
-					this.callbacks.onWake?.(
+					this.wake(
 						`<subagent-progress id="${run.id}" agent="${run.agent}">\n${question}\n</subagent-progress>`,
 						{ runId: run.id, agent: run.agent, reason },
 					);
@@ -200,7 +225,7 @@ export class SubagentManager {
 						// The blocked parent cannot receive a wake: return its call early; the result shows the question.
 						this.detachFromParent(run);
 					} else {
-						this.callbacks.onWake?.(
+						this.wake(
 							`<subagent-question id="${run.id}" agent="${run.agent}" label="${run.label}">\n${question}\n\nReply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })\n</subagent-question>`,
 							{ runId: run.id, agent: run.agent, reason },
 						);
@@ -429,7 +454,7 @@ export class SubagentManager {
 				this.watchdogHooks?.maybeStop();
 
 				if (run.async && !suppressWake && !run.zombie) {
-					this.callbacks.onWake?.(this.formatWakeMessage(run), {
+					this.wake(this.formatWakeMessage(run), {
 						runId: run.id,
 						agent: run.agent,
 						status: run.status,
@@ -459,6 +484,7 @@ export class SubagentManager {
 		let parentBlocked = !isAsync;
 		let nextIdx = 0;
 		const launchNext = async (): Promise<RunRecord | undefined> => {
+			await this.suspended?.promise;
 			if (nextIdx >= tasks.length || group.cancelled) return undefined;
 			const idx = nextIdx++;
 			group.queued -= 1;
@@ -578,10 +604,13 @@ export class SubagentManager {
 		return `Stopped ${run.id} (${run.agent}).`;
 	}
 
-	async stopAll(): Promise<void> {
+	/** Stops every unfinished run, cancels queued tasks, and returns the ids of the stopped runs. */
+	async stopAll(): Promise<string[]> {
 		for (const g of this.groups.values()) g.cancelled = true;
-		const active = [...this.runs.values()].filter(isActive);
-		await Promise.all(active.map((r) => this.stopRun(r.id)));
+		this.suspended?.resolve(); // let waiting queues see the cancellation
+		const active = [...this.runs.values()].filter(isActive).map((r) => r.id);
+		await Promise.all(active.map((id) => this.stopRun(id)));
+		return active;
 	}
 
 	cleanupRunWorktree(idOrPrefix: string, deleteBranch = false): string {
