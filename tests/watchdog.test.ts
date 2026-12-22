@@ -1,12 +1,13 @@
 import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { loadWatchdogConfig, saveWatchdogConfig } from "../src/agents.ts";
-import { formatWatchdogSettingsRows, openWatchdogConfigTui } from "../src/tui.ts";
+import { loadWatchdogConfig, saveAgentOverride, saveWatchdogConfig } from "../src/agents.ts";
+import { formatWatchdogSettingsRows, openModelConfigTui, openWatchdogConfigTui } from "../src/tui.ts";
 import { registerLeanSubagents } from "../src/index.ts";
-import { mapSessionEventToProgress, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "../src/runner.ts";
+import { assistantFailure, mapSessionEventToProgress, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "../src/runner.ts";
 import type { WatchdogConfig } from "../src/types.ts";
 import { formatWatchdogState, Watchdog } from "../src/watchdog.ts";
 
@@ -300,7 +301,7 @@ describe("watchdog sweep", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("signal-ignoring completeFn hard-times-out: retry/check, after 2 failed checks notify-once+disable, no raw wake (Q-A)", async () => {
+	it("signal-ignoring completeFn hard-times-out: retry/check, after 2 failed checks notify-once+pause, no raw wake", async () => {
 		let calls = 0;
 		const s = makeSetup({
 			config: cfg({ checkTimeoutMs: 30 }),
@@ -318,9 +319,9 @@ describe("watchdog sweep", () => {
 		assert.equal(calls, 4); // 2nd failed check (2 attempts)
 		assert.equal(s.wakes.length, 0); // NO raw-evidence wake (Q-A)
 		assert.equal(s.notifies.length, 1);
-		assert.match(s.notifies[0]!, /Watchdog disabled/);
-		await s.wd.sweep(T0 + 60001 + 60000 + 999999);
-		assert.equal(calls, 4); // disabled until fingerprint changes: no repeated calls
+		assert.match(s.notifies[0]!, /Watchdog paused/);
+		await s.wd.sweep(T0 + 60001 + 30000 + 299000);
+		assert.equal(calls, 4); // paused for 5m: no repeated calls
 		assert.equal(s.wakes.length, 0);
 		assert.equal(s.notifies.length, 1);
 		s.release.get("hang-task")?.();
@@ -329,7 +330,7 @@ describe("watchdog sweep", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	it("stopReason error is a failed call: after 2 failed checks notify-once+disable, no raw wake (Q-A)", async () => {
+	it("stopReason error is a failed call: after 2 failed checks notify-once+pause, no raw wake", async () => {
 		let calls = 0;
 		const s = makeSetup({
 			completeFn: async () => { calls++; return { stopReason: "error", errorMessage: "boom", content: [] }; },
@@ -346,9 +347,40 @@ describe("watchdog sweep", () => {
 		assert.equal(calls, 4);
 		assert.equal(s.wakes.length, 0);
 		assert.equal(s.notifies.length, 1);
-		assert.match(s.notifies[0]!, /Watchdog disabled.*boom/);
-		await s.wd.sweep(T0 + 60001 + 60000 + 999999);
+		assert.match(s.notifies[0]!, /Watchdog paused.*boom/);
+		await s.wd.sweep(T0 + 60001 + 30000 + 299000);
 		assert.equal(calls, 4);
+		s.release.get("hang-task")?.();
+		await run.donePromise;
+		s.wd.stop();
+		fs.rmSync(s.cwd, { recursive: true, force: true });
+	});
+
+	it("outage pauses with doubling backoff, notifies once, and recovers on its own", async () => {
+		let calls = 0;
+		let up = false;
+		const s = makeSetup({ completeFn: async () => { calls++; if (!up) throw new Error("ECONNRESET"); return hangJson(); } });
+		const run = await s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: true }, undefined, s.cwd);
+		await tick();
+		const T0 = 7_500_000;
+		const MIN = 60_000;
+		run.progress!.lastProgressAt = T0;
+		await s.wd.sweep(T0 + 60001);
+		const paused = T0 + 60001 + 30000;
+		await s.wd.sweep(paused);
+		assert.equal(calls, 4);
+		assert.match(formatWatchdogState(s.wd.getState(paused)), /^watchdog: paused \(cpa\/test-model: retry in \d+m\d\ds; calls failing: ECONNRESET\)$/);
+		const retry1 = paused + 5 * MIN + 1000;
+		await s.wd.sweep(retry1);
+		assert.equal(calls, 6, "one check after 5m");
+		await s.wd.sweep(retry1 + 9 * MIN);
+		assert.equal(calls, 6, "second pause is 10m");
+		assert.equal(s.notifies.length, 1, "one notification per outage");
+		up = true;
+		await s.wd.sweep(retry1 + 10 * MIN + 1000);
+		assert.equal(calls, 7);
+		assert.equal(s.wakes.length, 1, "stall reported once the model is back");
+		assert.equal(formatWatchdogState(s.wd.getState()), "watchdog: active (cpa/test-model)");
 		s.release.get("hang-task")?.();
 		await run.donePromise;
 		s.wd.stop();
@@ -518,7 +550,7 @@ describe("defaultComplete (fake registry, M2)", () => {
 			const wd = makeWd(fake);
 			await (wd as never as { defaultComplete(p: unknown): Promise<string> }).defaultComplete(packet({ thinking }));
 			assert.equal("maxTokens" in opts!, false, `maxTokens must be omitted (thinking=${String(thinking)})`);
-			assert.equal(opts!.reasoning, thinking);
+			assert.equal(opts!.reasoning, thinking === "off" ? undefined : thinking, "off must not reach the adapter as a truthy level");
 			wd.stop();
 		}
 	});
@@ -986,6 +1018,417 @@ describe("sync early return & bounded stop", () => {
 	});
 });
 
+describe("aborting a sync call (Esc)", () => {
+	// hang until abort() is called, like a cooperative pi session
+	const coopManager = (cwd: string, wakes: string[], prompts: string[]) => new SubagentManager({
+		agentDir: cwd,
+		callbacks: { onWake: (m) => { wakes.push(m); } },
+		factory: async (input) => {
+			fs.writeFileSync(input.sessionFile, "{}\n");
+			let fail!: (e: Error) => void;
+			return {
+				handle: {
+					prompt: (text) => { prompts.push(text); return text === "fast" ? Promise.resolve() : new Promise<void>((_r, rej) => { fail = rej; }); },
+					steer: async () => {},
+					abort: async () => { fail(new Error("aborted")); },
+					dispose: () => {},
+				},
+				getFinalText: () => "ok",
+			};
+		},
+	});
+
+	it("stops the single, resumed, or parallel runs it waits for, cancels the queue, and sends no wake", async () => {
+		const cwd = makeTempDir("pi-lean-sub-esc-");
+		const wakes: string[] = [];
+		const prompts: string[] = [];
+		const mgr = coopManager(cwd, wakes, prompts);
+		const single = new AbortController();
+		const launch = mgr.launchSingle({ agent: "worker", task: "hang", async: false }, undefined, cwd, single.signal);
+		await tick();
+		single.abort();
+		assert.equal((await launch).status, "stopped");
+
+		const run = await launch;
+		const resumed = new AbortController();
+		const resume = mgr.resumeRun(run.id, "hang", false, undefined, cwd, resumed.signal);
+		await tick();
+		resumed.abort();
+		assert.equal((await resume).status, "stopped");
+
+		const prev = process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY;
+		process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY = "2";
+		try {
+			const group = new AbortController();
+			const par = mgr.launchParallel([1, 2, 3].map(() => ({ agent: "worker", task: "hang" })), false, undefined, cwd, group.signal);
+			await tick();
+			group.abort();
+			const res = await par;
+			assert.deepEqual(res.runs.map((r) => r.status), ["stopped", "stopped"]);
+			assert.equal(res.cancelled, 1);
+		} finally {
+			if (prev === undefined) delete process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY; else process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY = prev;
+		}
+		await tick(30);
+		assert.equal(prompts.length, 4);
+		assert.deepEqual(wakes, []);
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+
+	it("releases the call when the tool ignores abort, and leaves detached runs alone", async () => {
+		const s = makeSetup({ abortNever: true });
+		const stuck = new AbortController();
+		const launch = s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: false }, undefined, s.cwd, stuck.signal);
+		await tick();
+		stuck.abort();
+		assert.equal((await launch).zombie, true);
+		s.release.get("hang-task")?.();
+
+		const asked = new AbortController();
+		const run = await s.mgr.launchSingle({ agent: "worker", task: "ask-question", async: false }, undefined, s.cwd, asked.signal);
+		assert.equal(run.status, "waiting_reply");
+		assert.match(syncEarlyReturnNote(run), /waiting for your reply/);
+		assert.doesNotMatch(syncEarlyReturnNote(run), /stall/);
+		const running = { ...run, status: "running" } as typeof run;
+		assert.match(syncParallelEarlyReturnNote("grp-x", 1, [running, run]), /waiting for your reply/);
+		assert.doesNotMatch(syncParallelEarlyReturnNote("grp-x", 1, [running, run]), /stall/);
+		assert.match(syncParallelEarlyReturnNote("grp-x", 1, [running]), /suspected stall/);
+		asked.abort();
+		await tick();
+		assert.equal(run.status, "waiting_reply", "the call already returned; aborting it later must not stop the child");
+		s.mgr.replyRun(run.id, "A");
+		await run.donePromise;
+		assert.equal(run.status, "completed");
+		fs.rmSync(s.cwd, { recursive: true, force: true });
+	});
+});
+
+describe("model failures and resume bookkeeping", () => {
+	it("a run whose last model call failed is failed with its error; resume starts clean", async () => {
+		const cwd = makeTempDir("pi-lean-sub-llmfail-");
+		let failure: { error: string; partialText: string } | undefined = { error: "400: boom", partialText: "partial work" };
+		const mgr = new SubagentManager({
+			agentDir: cwd,
+			factory: async (input) => {
+				fs.writeFileSync(input.sessionFile, "{}\n");
+				return { handle: { prompt: async () => {}, steer: async () => {}, abort: async () => {}, dispose: () => {} }, getFinalText: () => "all good", getFailure: () => failure };
+			},
+		});
+		const run = await mgr.launchSingle({ agent: "worker", task: "t", async: false }, undefined, cwd);
+		assert.equal(run.status, "failed");
+		assert.match(mgr.formatCompactResult(run), /Error: 400: boom\npartial work/);
+		run.startedAt -= 3_600_000;
+		failure = undefined;
+		await mgr.resumeRun(run.id, "again", false, undefined, cwd);
+		assert.equal(run.status, "completed");
+		assert.equal(run.error, undefined);
+		assert.equal(run.output, "all good");
+		assert.ok(run.endedAt! - run.startedAt < 60_000, "duration excludes time before the resume");
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+
+	it("assistantFailure only reports failed assistant messages", () => {
+		assert.equal(assistantFailure({ role: "assistant", stopReason: "error", errorMessage: "503" }), "503");
+		assert.equal(assistantFailure({ role: "assistant", stopReason: "aborted" }), "model call aborted");
+		assert.equal(assistantFailure({ role: "assistant", stopReason: "stop" }), undefined);
+		assert.equal(assistantFailure({ role: "user" }), undefined);
+	});
+
+	it("waiting for the first token counts as the llm phase", () => {
+		const mgr = new SubagentManager({ factory: makeFactory(async () => "") });
+		const run = { toolCalls: 0, logFile: "/dev/null", status: "running" } as never as import("../src/types.ts").RunRecord;
+		mgr.applyProgress(run, { type: "turn_start" });
+		mgr.applyProgress(run, { type: "message_end", message: { role: "user", content: "hi" } });
+		assert.equal(run.progress!.phase, "llm");
+		mgr.applyProgress(run, { type: "message_end", message: { role: "assistant", content: [] } });
+		assert.equal(run.progress!.phase, "idle");
+	});
+});
+
+describe("stall report freshness", () => {
+	it("a detached false alarm disappears from status once the child progresses", async () => {
+		const s = makeSetup({ completeFn: async () => hangJson() });
+		const launch = s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: false }, undefined, s.cwd);
+		await tick();
+		const run = s.mgr.listRuns()[0]!;
+		const T0 = 20_000_000;
+		run.progress!.lastProgressAt = T0;
+		await s.wd.sweep(T0 + 60001);
+		await launch;
+		assert.match(s.mgr.formatCompactResult(run), /appears stalled/);
+		s.mgr.applyProgress(run, { type: "tool_execution_update", toolCallId: "tc1", toolName: "bash", partialResult: "alive" });
+		assert.equal(run.status, "running");
+		assert.doesNotMatch(s.mgr.formatCompactResult(run), /appears stalled/);
+		s.release.get("hang-task")?.();
+		await run.donePromise;
+		s.wd.stop();
+		fs.rmSync(s.cwd, { recursive: true, force: true });
+	});
+
+	const stub = (id: string) => ({ id, agent: "worker", label: id, task: "", cwd: "", status: "running", startedAt: 0, logFile: "", toolCalls: 0, progress: { phase: "llm", lastProgressAt: 0, progressSeq: 1, inFlight: new Map(), history: [], lastAssistantExcerpt: "" } }) as never as import("../src/types.ts").RunRecord;
+	const NOW = 1_000_000;
+
+	it("a report whose run moved on during a later check is dropped", async () => {
+		const runs = [stub("r-moved"), stub("r-hung")];
+		const wakes: string[] = [];
+		const wd = new Watchdog({ listRuns: () => runs, triggerStall: () => {} }, {
+			getConfig: () => cfg(),
+			onWake: (m) => { wakes.push(m); },
+			completeFn: async ({ run }) => { if (run.id === "r-hung") runs[0]!.progress!.progressSeq++; return hangJson(); },
+		});
+		await wd.sweep(NOW);
+		assert.equal(wakes.length, 1);
+		assert.match(wakes[0]!, /count="1"/);
+		assert.match(wakes[0]!, /r-hung/);
+		assert.doesNotMatch(wakes[0]!, /r-moved/);
+		wd.stop();
+	});
+
+	it("a finished report does not wait for a slow later check; quick ones are combined", async () => {
+		const wakes: string[] = [];
+		let release!: () => void;
+		let slow = true;
+		const make = () => new Watchdog({ listRuns: () => [stub("r-1"), stub("r-2")], triggerStall: () => {} }, {
+			getConfig: () => cfg({ checkTimeoutMs: 5000 }),
+			reportBatchMs: 20,
+			onWake: (m) => { wakes.push(m); },
+			completeFn: async ({ run }) => { if (slow && run.id === "r-2") await new Promise<void>((r) => { release = r; }); return hangJson(); },
+		});
+		const wd = make();
+		const sweep = wd.sweep(NOW);
+		await tick(60);
+		assert.equal(wakes.length, 1, "r-1 reported while r-2 is still being checked");
+		assert.match(wakes[0]!, /r-1/);
+		release();
+		await sweep;
+		assert.equal(wakes.length, 2);
+		assert.doesNotMatch(wakes[1]!, /r-1/);
+		wd.stop();
+		slow = false;
+		wakes.length = 0;
+		const wd2 = make();
+		await wd2.sweep(NOW);
+		assert.equal(wakes.length, 1);
+		assert.match(wakes[0]!, /count="2"/);
+		wd2.stop();
+	});
+});
+
+describe("stop vs parallel queues and session startup", () => {
+	const T = (task: string) => ({ agent: "worker", task });
+	const withConcurrency = async (n: number, fn: () => Promise<void>) => {
+		const prev = process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY;
+		process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY = String(n);
+		try { await fn(); } finally {
+			if (prev === undefined) delete process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY; else process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY = prev;
+		}
+	};
+	const batchWakes = (s: Setup) => s.wakes.filter((w) => w.includes("<subagent-batch-complete"));
+
+	for (const isAsync of [true, false]) {
+		it(`zombie frees its slot: queued tasks run and one batch wake follows (async=${isAsync})`, () => withConcurrency(1, async () => {
+			const s = makeSetup({ abortNever: true });
+			const launch = s.mgr.launchParallel([T("hang-task"), T("fast")], isAsync, undefined, s.cwd);
+			await tick();
+			const hung = s.mgr.listRuns().find((r) => r.task === "hang-task")!;
+			assert.match(await s.mgr.stopRun(hung.id), /zombie/);
+			await launch;
+			await tick(50);
+			assert.equal(s.mgr.listRuns().find((r) => r.task === "fast")?.status, "completed");
+			assert.equal(batchWakes(s).length, 1);
+			assert.match(batchWakes(s)[0]!, /zombie: abort requested/);
+			assert.match(batchWakes(s)[0]!, /fast-done/);
+			s.release.get("hang-task")?.();
+			await hung.donePromise;
+			assert.equal(batchWakes(s).length, 1);
+			fs.rmSync(s.cwd, { recursive: true, force: true });
+		}));
+	}
+
+	it("sync group whose last member becomes a zombie returns a final result without a batch wake", async () => {
+		const s = makeSetup({ abortNever: true });
+		const launch = s.mgr.launchParallel([T("fast"), T("hang-task")], false, undefined, s.cwd);
+		await tick();
+		const hung = s.mgr.listRuns().find((r) => r.task === "hang-task")!;
+		await s.mgr.stopRun(hung.id);
+		const par = await launch;
+		await tick(30);
+		assert.equal(par.runs.length, 2);
+		assert.equal(par.queued, 0);
+		assert.equal(batchWakes(s).length, 0);
+		s.release.get("hang-task")?.();
+		await hung.donePromise;
+		fs.rmSync(s.cwd, { recursive: true, force: true });
+	});
+
+	for (const how of ["group", "all"] as const) {
+		it(`stop ${how} cancels queued tasks`, () => withConcurrency(1, async () => {
+			const s = makeSetup({ abortNever: true });
+			const par = await s.mgr.launchParallel([T("hang-task"), T("fast"), T("fast")], true, undefined, s.cwd);
+			await tick();
+			assert.equal(par.queued, 2);
+			if (how === "group") assert.match(await s.mgr.stopRun(par.groupId), /2 queued task\(s\) cancelled by stop; never launched/);
+			else await s.mgr.stopAll();
+			s.release.get("hang-task")?.();
+			await tick(50);
+			assert.equal(s.mgr.listRuns().length, 1, "queued tasks must not launch after stop");
+			assert.equal(batchWakes(s).length, 1);
+			assert.match(batchWakes(s)[0]!, /2 queued task\(s\) cancelled/);
+			fs.rmSync(s.cwd, { recursive: true, force: true });
+		}));
+	}
+
+	for (const isAsync of [true, false]) {
+		it(`a queued task that fails to launch is reported and the rest still run (async=${isAsync})`, () => withConcurrency(1, async () => {
+			const s = makeSetup({});
+			// cwd is not a git repo, so worktree:true fails at launch.
+			const par = await s.mgr.launchParallel([T("fast"), { ...T("fast"), worktree: true }, T("fast")], isAsync, undefined, s.cwd);
+			await tick(50);
+			assert.deepEqual(s.mgr.listRuns().map((r) => r.status).sort(), ["completed", "completed", "failed"]);
+			const text = isAsync ? batchWakes(s)[0]! : s.mgr.formatResults(par.runs);
+			assert.equal(batchWakes(s).length, isAsync ? 1 : 0);
+			assert.match(text, /launch failed: worktree:true requires a git repository/);
+			assert.equal(text.match(/fast-done/g)?.length, 2);
+			fs.rmSync(s.cwd, { recursive: true, force: true });
+		}));
+	}
+
+	it("launch failure after a sync batch detached still produces the batch wake", () => withConcurrency(1, async () => {
+		const s = makeSetup({ completeFn: async () => hangJson() });
+		const launch = s.mgr.launchParallel([T("hang-task"), { ...T("fast"), worktree: true }], false, undefined, s.cwd);
+		await tick();
+		const T0 = 21_000_000;
+		s.mgr.listRuns()[0]!.progress!.lastProgressAt = T0;
+		await s.wd.sweep(T0 + 60001);
+		assert.equal((await launch).queued, 1);
+		s.release.get("hang-task")?.();
+		await tick(50);
+		assert.equal(batchWakes(s).length, 1);
+		assert.match(batchWakes(s)[0]!, /launch failed/);
+		s.wd.stop();
+		fs.rmSync(s.cwd, { recursive: true, force: true });
+	}));
+
+	it("an unknown agent anywhere in the batch rejects before anything launches", async () => {
+		const s = makeSetup({});
+		await assert.rejects(s.mgr.launchParallel([T("fast"), { agent: "nope", task: "x" }], true, undefined, s.cwd), /Unknown agent "nope"/);
+		assert.equal(s.mgr.listRuns().length, 0);
+		fs.rmSync(s.cwd, { recursive: true, force: true });
+	});
+
+	it("cleanup refuses a zombie's worktree until its tool exits", async () => {
+		const s = makeSetup({ abortNever: true });
+		const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: s.cwd, stdio: "ignore" });
+		git("init"); git("commit", "--allow-empty", "-m", "init");
+		const run = await s.mgr.launchSingle({ agent: "worker", task: "hang-task", async: true, worktree: true }, undefined, s.cwd);
+		await tick();
+		assert.match(await s.mgr.stopRun(run.id), /zombie/);
+		assert.throws(() => s.mgr.cleanupRunWorktree(run.id), /tool has not exited/);
+		assert.ok(fs.existsSync(run.worktree!.path));
+		s.release.get("hang-task")?.();
+		await run.donePromise;
+		assert.match(s.mgr.formatCompactResult(run), /hung tool has since exited/);
+		assert.match(s.mgr.cleanupRunWorktree(run.id), /Removed worktree/);
+		assert.equal(fs.existsSync(run.worktree!.path), false);
+		fs.rmSync(s.cwd, { recursive: true, force: true });
+	});
+
+	const startupManager = (cwd: string, gate: Promise<void>) => {
+		fs.writeFileSync(path.join(cwd, "settings.json"), JSON.stringify({ subagents: { watchdog: { stopTimeoutMs: 1000 } } }));
+		const seen = { prompts: 0, disposed: 0 };
+		const mgr = new SubagentManager({
+			agentDir: cwd,
+			factory: async (input) => {
+				fs.writeFileSync(input.sessionFile, "{}\n");
+				await gate;
+				return { handle: { prompt: async () => { seen.prompts++; }, steer: async () => {}, abort: async () => {}, dispose: () => { seen.disposed++; } }, getFinalText: () => "x" };
+			},
+		});
+		return { mgr, seen };
+	};
+
+	it("stop during session creation never starts the prompt", async () => {
+		const cwd = makeTempDir("pi-lean-sub-startup-");
+		const { mgr, seen } = startupManager(cwd, tick(50));
+		const run = await mgr.launchSingle({ agent: "worker", task: "t", async: true }, undefined, cwd);
+		assert.match(await mgr.stopRun(run.id), /^Stopped/);
+		await run.donePromise;
+		assert.deepEqual(seen, { prompts: 0, disposed: 1 });
+		assert.equal(run.status, "stopped");
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+
+	it("hung session creation: stop is bounded, releases a sync caller, and refuses resume until unwound", async () => {
+		const cwd = makeTempDir("pi-lean-sub-startup-");
+		let open!: () => void;
+		const { mgr, seen } = startupManager(cwd, new Promise<void>((r) => { open = r; }));
+		const launch = mgr.launchSingle({ agent: "worker", task: "t", async: false }, undefined, cwd);
+		await tick();
+		const run = mgr.listRuns()[0]!;
+		assert.match(await mgr.stopRun(run.id), /zombie/);
+		assert.equal(await launch, run);
+		await assert.rejects(mgr.resumeRun(run.id, "again", true, undefined, cwd), /still unwinding/);
+		open();
+		await run.donePromise;
+		assert.deepEqual(seen, { prompts: 0, disposed: 1 });
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+
+	it("stop during prompt preflight aborts again when the agent loop starts", async () => {
+		const cwd = makeTempDir("pi-lean-sub-preflight-");
+		let aborts = 0;
+		let abortedInLoop = false;
+		const mgr = new SubagentManager({
+			agentDir: cwd,
+			factory: async (input) => {
+				let looping = false;
+				return {
+					handle: {
+						prompt: async () => { await tick(40); looping = true; input.onProgress?.({ type: "agent_start" }); },
+						steer: async () => {},
+						abort: async () => { aborts++; if (looping) abortedInLoop = true; },
+						dispose: () => {},
+					},
+					getFinalText: () => "x",
+				};
+			},
+		});
+		const run = await mgr.launchSingle({ agent: "worker", task: "t", async: true }, undefined, cwd);
+		await tick();
+		await mgr.stopRun(run.id);
+		await run.donePromise;
+		assert.equal(aborts, 2);
+		assert.equal(abortedInLoop, true);
+		assert.equal(run.status, "stopped");
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+});
+
+describe("settings saves never wipe an unreadable settings.json", () => {
+	it("refuses invalid JSON and non-objects, leaving the file untouched", () => {
+		const tmp = makeTempDir("pi-lean-sub-badsettings-");
+		const file = path.join(tmp, "settings.json");
+		for (const bad of ['{ "theme": "dark", // note\n "packages": ["a"], }', "[1]"]) {
+			fs.writeFileSync(file, bad);
+			assert.throws(() => saveWatchdogConfig({ model: "cpa/x" }, tmp), /Settings not saved/);
+			assert.throws(() => saveAgentOverride("worker", { model: "cpa/x" }, tmp), /Settings not saved/);
+			assert.equal(fs.readFileSync(file, "utf8"), bad);
+			const wd = new Watchdog({ listRuns: () => [], triggerStall: () => {} }, { getConfig: () => loadWatchdogConfig(tmp) });
+			assert.match(formatWatchdogState(wd.getState()), /^watchdog: disabled \(.*settings\.json is not /, "status names the broken file, not a missing model");
+			wd.stop();
+		}
+		fs.rmSync(tmp, { recursive: true, force: true });
+	});
+
+	it("still starts fresh for a missing or empty file", () => {
+		const tmp = makeTempDir("pi-lean-sub-nosettings-");
+		assert.equal(saveWatchdogConfig({ model: "cpa/x" }, tmp).model, "cpa/x");
+		fs.writeFileSync(path.join(tmp, "settings.json"), "");
+		assert.equal(saveWatchdogConfig({ model: "cpa/y" }, tmp).model, "cpa/y");
+		fs.rmSync(tmp, { recursive: true, force: true });
+	});
+});
+
 describe("watchdog state surfaces (S4)", () => {
 	it("getState/formatWatchdogState: active, no model, enabled:false, shut down", () => {
 		let config = cfg();
@@ -1079,6 +1522,53 @@ describe("watchdog settings TUI rows & save", () => {
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+
+	const tuiCtx = (cwd: string, answers: { custom?: unknown[]; select?: (string | undefined)[]; input?: string[] }) => {
+		const notifies: string[] = [];
+		const model = { provider: "cpa", id: "x", reasoning: false, maxTokens: 8192 };
+		const ctx = {
+			cwd, hasUI: true, model,
+			modelRegistry: { getAvailable: () => [model], getAll: () => [model], find: () => model },
+			ui: {
+				notify: (m: string, t?: string) => { notifies.push(`${t}:${m}`); },
+				custom: async () => answers.custom?.shift(),
+				select: async (_t: string, items: string[]) => { const want = answers.select?.shift(); return want && items.find((i) => i.includes(want)); },
+				input: async () => answers.input?.shift(),
+			},
+		};
+		return { ctx: ctx as never, notifies };
+	};
+
+	it("picking a model turns on a watchdog left at enabled: false, and the row shows that state", async () => {
+		const tmp = makeTempDir("pi-lean-sub-wdenable-");
+		const file = path.join(tmp, "settings.json");
+		fs.writeFileSync(file, JSON.stringify({ subagents: { watchdog: { model: "cpa/old", enabled: false } } }));
+		assert.match(formatWatchdogSettingsRows(loadWatchdogConfig(tmp))[0]!.label, /cpa\/old \(off \u2014 enabled: false\)/);
+		const { ctx, notifies } = tuiCtx(tmp, { custom: ["model", "cpa/x"] });
+		await openWatchdogConfigTui(ctx, tmp);
+		const c = loadWatchdogConfig(tmp);
+		assert.equal(c.enabled, true);
+		assert.equal(c.model, "cpa/x");
+		assert.deepEqual(notifies, ["info:\u266a updated -> cpa/x"]);
+		assert.doesNotMatch(formatWatchdogSettingsRows(c)[0]!.label, /off/);
+		fs.rmSync(tmp, { recursive: true, force: true });
+	});
+
+	it("both TUIs show an error, not success, when settings.json is invalid", async () => {
+		const tmp = makeTempDir("pi-lean-sub-tuibad-");
+		const file = path.join(tmp, "settings.json");
+		const bad = '{ "theme": "dark", }';
+		fs.writeFileSync(file, bad);
+		const wd = tuiCtx(tmp, { custom: ["toolIdle", "model", "cpa/x"], input: ["120"] });
+		await openWatchdogConfigTui(wd.ctx, tmp);
+		const models = tuiCtx(tmp, { select: ["worker", "Disable agent"] });
+		await openModelConfigTui(models.ctx, tmp);
+		assert.equal(wd.notifies.length, 2);
+		assert.equal(models.notifies.length, 1);
+		for (const n of [...wd.notifies, ...models.notifies]) assert.match(n, /^error:Settings not saved: .*not valid JSON/);
+		assert.equal(fs.readFileSync(file, "utf8"), bad);
+		fs.rmSync(tmp, { recursive: true, force: true });
 	});
 
 	it("openWatchdogConfigTui without UI notifies warning", async () => {

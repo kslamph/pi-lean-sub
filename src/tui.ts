@@ -516,6 +516,17 @@ class SearchablePicker implements Component {
 	}
 }
 
+/** Run a settings save; on failure show the error and return false. */
+function trySave(ctx: ExtensionContext, save: () => void): boolean {
+	try {
+		save();
+		return true;
+	} catch (err) {
+		ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+		return false;
+	}
+}
+
 /** Interactive TUI to configure per-agent model, thinking level, and enabled state in settings.json. */
 export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAgentDir()): Promise<void> {
 	if (!ctx.hasUI) {
@@ -564,7 +575,7 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 				},
 			);
 			if (!choice) continue;
-			saveAgentOverride(agent.name, { model: choice === "(inherit parent model)" ? undefined : choice }, agentDir);
+			if (!trySave(ctx, () => saveAgentOverride(agent.name, { model: choice === "(inherit parent model)" ? undefined : choice }, agentDir))) continue;
 			ctx.ui.notify(`Updated ${agent.name} model → ${choice}`, "info");
 		} else if (action.startsWith("Set thinking")) {
 			const model = resolveAgentModel(ctx, agent.model);
@@ -575,14 +586,14 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 				...levels,
 			]);
 			if (!choice) continue;
-			saveAgentOverride(agent.name, { thinking: choice === "(default)" ? undefined : choice }, agentDir);
+			if (!trySave(ctx, () => saveAgentOverride(agent.name, { thinking: choice === "(default)" ? undefined : choice }, agentDir))) continue;
 			ctx.ui.notify(`Updated ${agent.name} thinking → ${choice}`, "info");
 		} else if (action === "Enable agent" || action === "Disable agent") {
 			const disabled = action === "Disable agent";
-			saveAgentOverride(agent.name, { disabled }, agentDir);
+			if (!trySave(ctx, () => saveAgentOverride(agent.name, { disabled }, agentDir))) continue;
 			ctx.ui.notify(`${disabled ? "Disabled" : "Enabled"} ${agent.name}`, "info");
 		} else if (action === "Reset overrides to default") {
-			saveAgentOverride(agent.name, null, agentDir);
+			if (!trySave(ctx, () => saveAgentOverride(agent.name, null, agentDir))) continue;
 			ctx.ui.notify(`Reset overrides for ${agent.name}`, "info");
 		}
 	}
@@ -601,7 +612,7 @@ export function formatWatchdogSettingsRows(config: WatchdogConfig): WatchdogSett
 	return [
 		{
 			id: "model",
-			label: `Watchdog model: ${config.model ?? "(disabled — no model)"}`,
+			label: `Watchdog model: ${config.model ?? "(disabled — no model)"}${config.model && !config.enabled ? " (off — enabled: false)" : ""}`,
 			tip: "Judges if a quiet subagent is hung. No model = watchdog off.",
 		},
 		{
@@ -717,16 +728,17 @@ export async function openWatchdogConfigTui(ctx: ExtensionContext, agentDir = ge
 			);
 			if (!choice) continue;
 			if (choice === WATCHDOG_DISABLED_MODEL) {
-				saveWatchdogConfig({ model: undefined }, agentDir);
+				if (!trySave(ctx, () => saveWatchdogConfig({ model: undefined }, agentDir))) continue;
 				ctx.ui.notify("♪ updated -> watchdog off (no model)", "info");
 			} else {
 				const fresh = loadWatchdogConfig(agentDir);
 				const supported = supportedThinkingLevels(resolveAgentModel(ctx, choice));
 				const patch: Partial<WatchdogConfig> = {
 					model: choice,
+					enabled: undefined, // picking a model turns the watchdog on: drop a leftover `enabled: false`
 					thinking: fresh.thinking && supported.includes(fresh.thinking) ? fresh.thinking : undefined,
 				};
-				saveWatchdogConfig(patch, agentDir);
+				if (!trySave(ctx, () => saveWatchdogConfig(patch, agentDir))) continue;
 				ctx.ui.notify(`♪ updated -> ${choice}`, "info");
 			}
 			continue;
@@ -749,7 +761,7 @@ export async function openWatchdogConfigTui(ctx: ExtensionContext, agentDir = ge
 			ctx.ui.notify(`Invalid idle time ${sec}s: must be between ${WATCHDOG_IDLE_MIN_SEC} and ${WATCHDOG_IDLE_MAX_SEC} seconds.`, "error");
 			continue;
 		}
-		saveWatchdogConfig(isTool ? { toolIdleMs: sec * 1000 } : { llmIdleMs: sec * 1000 }, agentDir);
+		if (!trySave(ctx, () => saveWatchdogConfig(isTool ? { toolIdleMs: sec * 1000 } : { llmIdleMs: sec * 1000 }, agentDir))) continue;
 		ctx.ui.notify(`♪ updated -> ${sec}s`, "info");
 	}
 }

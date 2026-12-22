@@ -125,6 +125,26 @@ export function loadSettingsOverrides(agentDir = getAgentDir()): Record<string, 
 	}
 }
 
+/** Parsed settings.json; {} when missing or empty. Throws when it exists but is not a readable JSON object. */
+function readSettingsFile(settingsPath: string): Record<string, unknown> {
+	let text: string;
+	try {
+		text = fs.readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, "");
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw new Error(`cannot read ${settingsPath} (${err instanceof Error ? err.message : String(err)})`);
+	}
+	if (!text.trim()) return {};
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (err) {
+		throw new Error(`${settingsPath} is not valid JSON (${err instanceof Error ? err.message : String(err)})`);
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${settingsPath} is not a JSON object`);
+	return parsed as Record<string, unknown>;
+}
+
 /** Bounded-stop wait range (ms) for `subagents.watchdog.stopTimeoutMs`. */
 export const STOP_TIMEOUT_MIN_MS = 1000;
 export const STOP_TIMEOUT_MAX_MS = 60000;
@@ -137,18 +157,20 @@ function clampNum(value: unknown, fallback: number, min: number, max: number): n
 /** Read + validate `subagents.watchdog` from global settings.json. No model => disabled. */
 export function loadWatchdogConfig(agentDir = getAgentDir()): WatchdogConfig {
 	let rawWatchdog: Record<string, unknown> = {};
+	let settingsError: string | undefined;
 	try {
-		const raw = JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")) as { subagents?: { watchdog?: unknown } };
+		const raw = readSettingsFile(path.join(agentDir, "settings.json")) as { subagents?: { watchdog?: unknown } };
 		if (raw?.subagents?.watchdog && typeof raw.subagents.watchdog === "object" && !Array.isArray(raw.subagents.watchdog)) {
 			rawWatchdog = raw.subagents.watchdog as Record<string, unknown>;
 		}
-	} catch {
-		// No settings => watchdog disabled
+	} catch (err) {
+		settingsError = (err as Error).message; // disabled, and the status line says why
 	}
 	const modelRaw = typeof rawWatchdog.model === "string" && rawWatchdog.model.trim() ? rawWatchdog.model.trim() : undefined;
 	const thinking = normalizeThinking(typeof rawWatchdog.thinking === "string" ? rawWatchdog.thinking : undefined) ?? parseModelSpec(modelRaw).thinking;
 	const enabled = modelRaw !== undefined && rawWatchdog.enabled !== false;
 	return {
+		...(settingsError ? { settingsError } : {}),
 		enabled,
 		model: modelRaw,
 		thinking,
@@ -162,6 +184,15 @@ export function loadWatchdogConfig(agentDir = getAgentDir()): WatchdogConfig {
 	};
 }
 
+/** Read settings.json before a rewrite; refuses (throws) when it is unreadable so the save cannot wipe it. */
+function readSettingsForUpdate(settingsPath: string): Record<string, unknown> {
+	try {
+		return readSettingsFile(settingsPath);
+	} catch (err) {
+		throw new Error(`Settings not saved: ${(err as Error).message}. Fix the file and retry.`);
+	}
+}
+
 export function saveAgentOverride(
 	agentName: string,
 	patch: AgentOverride | null,
@@ -169,15 +200,7 @@ export function saveAgentOverride(
 ): void {
 	const settingsPath = path.join(agentDir, "settings.json");
 	fs.mkdirSync(agentDir, { recursive: true });
-	let root: Record<string, unknown> = {};
-	try {
-		const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			root = parsed as Record<string, unknown>;
-		}
-	} catch {
-		// Start fresh if settings.json doesn't exist yet
-	}
+	const root = readSettingsForUpdate(settingsPath);
 	const subagents =
 		root.subagents && typeof root.subagents === "object" && !Array.isArray(root.subagents)
 			? { ...(root.subagents as Record<string, unknown>) }
@@ -210,15 +233,7 @@ export function saveAgentOverride(
 export function saveWatchdogConfig(patch: Partial<WatchdogConfig>, agentDir = getAgentDir()): WatchdogConfig {
 	const settingsPath = path.join(agentDir, "settings.json");
 	fs.mkdirSync(agentDir, { recursive: true });
-	let root: Record<string, unknown> = {};
-	try {
-		const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			root = parsed as Record<string, unknown>;
-		}
-	} catch {
-		// Start fresh if settings.json doesn't exist yet
-	}
+	const root = readSettingsForUpdate(settingsPath);
 	const subagents =
 		root.subagents && typeof root.subagents === "object" && !Array.isArray(root.subagents)
 			? { ...(root.subagents as Record<string, unknown>) }

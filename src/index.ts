@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { formatProgressSummary, readLogTail, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "./runner.ts";
+import { cancelledTasksNote, formatProgressSummary, readLogTail, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "./runner.ts";
 import { loadWatchdogConfig } from "./agents.ts";
 import { formatWatchdogState, Watchdog, type WatchdogCompleteFn } from "./watchdog.ts";
 import {
@@ -30,7 +30,8 @@ function formatRunLine(r: RunRecord): string {
 		const tail = firstTool?.outputTail;
 		if (tail) extra += ` · tail:${tail.slice(-120).replace(/\s+/g, " ")}`;
 	}
-	if (r.zombie) extra += " · zombie";
+	if (r.status === "failed" && r.error) extra += ` — ERROR: ${r.error.replace(/\s+/g, " ").slice(0, 160)}`;
+	if (r.zombie) extra += r.endedAt === undefined ? " · zombie" : " · zombie (tool exited)";
 	return `- ${r.id} [${r.status}] ${r.agent} (${r.label}, ${dur.toFixed(1)}s)${extra}`;
 }
 
@@ -160,7 +161,7 @@ export function registerLeanSubagents(
 		description: SUBAGENT_DESCRIPTION,
 		promptSnippet: SUBAGENT_SNIPPET,
 		parameters: SubagentParams,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			lastCtx = ctx; captureRegistry(ctx);
 			const isAsync = params.async ?? true;
 			const baseCwd = ctx.cwd || process.cwd();
@@ -170,7 +171,7 @@ export function registerLeanSubagents(
 					if (!params.task?.trim()) {
 						return { isError: true, content: [{ type: "text", text: "resume requires a non-empty task message." }], details: {} };
 					}
-					const run = await manager.resumeRun(params.resume, params.task, isAsync, ctx, baseCwd);
+					const run = await manager.resumeRun(params.resume, params.task, isAsync, ctx, baseCwd, signal);
 					const earlyNote = isAsync ? "" : syncEarlyReturnNote(run);
 					const text = isAsync
 						? `Resumed ${run.id} (${run.agent}) in background. You will be woken on completion.`
@@ -179,7 +180,7 @@ export function registerLeanSubagents(
 				}
 
 				if (params.tasks && params.tasks.length > 0) {
-					const { groupId, runs, queued } = await manager.launchParallel(params.tasks, isAsync, ctx, baseCwd);
+					const { groupId, runs, queued, cancelled } = await manager.launchParallel(params.tasks, isAsync, ctx, baseCwd, signal);
 					if (isAsync) {
 						const sharedCwd = new Map<string, number>();
 						for (const t of params.tasks) {
@@ -197,9 +198,8 @@ export function registerLeanSubagents(
 						];
 						return { content: [{ type: "text", text: lines.join("\n") }], details: { groupId, runIds: runs.map((r) => r.id) } };
 					}
-					const parNote = syncParallelEarlyReturnNote(groupId, queued ?? Math.max(0, params.tasks.length - runs.length), runs);
-					const earlyNote = runs.map((r) => syncEarlyReturnNote(r)).find(Boolean) ?? "";
-					const summary = manager.formatResults(runs) + (parNote ? `\n${parNote}` : "") + (earlyNote ? `\n${earlyNote}` : "");
+					const parNote = [syncParallelEarlyReturnNote(groupId, queued, runs), cancelledTasksNote(cancelled)].filter(Boolean).join("\n");
+					const summary = manager.formatResults(runs) + (parNote ? `\n${parNote}` : "");
 					return { content: [{ type: "text", text: summary }], details: { groupId, runIds: runs.map((r) => r.id) } };
 				}
 
@@ -223,6 +223,7 @@ export function registerLeanSubagents(
 					},
 					ctx,
 					baseCwd,
+					signal,
 				);
 
 				if (isAsync) {

@@ -23,16 +23,21 @@ export interface CompletePacket {
 export type WatchdogCompleteFn = (packet: CompletePacket) => Promise<unknown>;
 
 export interface WatchdogState {
-	state: "active" | "disabled";
+	state: "active" | "paused" | "disabled";
 	model?: string;
 	reason?: string;
 }
+
+/** Pause after repeated call failures: 5m, doubling per failed retry, capped at 60m. */
+const PAUSE_BASE_MS = 5 * 60 * 1000;
+const PAUSE_MAX_MS = 60 * 60 * 1000;
+const REPORT_BATCH_MS = 15 * 1000;
 
 /** One status line, e.g. `watchdog: active (cpa/x)` or `watchdog: disabled (no model configured)`. */
 export function formatWatchdogState(s: WatchdogState): string {
 	if (s.state === "active") return `watchdog: active (${s.model ?? "?"})`;
 	const reason = s.model && s.reason !== "no model configured" ? `${s.model}: ${s.reason ?? "disabled"}` : s.reason ?? "disabled";
-	return `watchdog: disabled (${reason.replace(/\s+/g, " ").slice(0, 200)})`;
+	return `watchdog: ${s.state} (${reason.replace(/\s+/g, " ").slice(0, 200)})`;
 }
 
 /** Model could not be resolved/used at check time (unknown model or no configured auth). Notify once and disable until the model+thinking fingerprint changes. */
@@ -61,6 +66,8 @@ export interface WatchdogOptions {
 	completeFn?: WatchdogCompleteFn;
 	complete?: WatchdogCompleteFn;
 	sweepIntervalMs?: number;
+	/** Longest a finished report waits to be combined with others from the same sweep. */
+	reportBatchMs?: number;
 }
 
 const BUILTIN = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
@@ -160,6 +167,7 @@ export class Watchdog {
 	private disabledFingerprint: string | undefined;
 	private disabledReason: string | undefined;
 	private consecutiveFailures = 0;
+	private pause: { fingerprint: string; until: number; count: number; reason: string } | undefined;
 
 	constructor(managerOrOptions: WatchdogManagerLike | SubagentManager | WatchdogOptions, maybeOptions?: WatchdogOptions) {
 		let manager: WatchdogManagerLike | undefined;
@@ -246,15 +254,29 @@ export class Watchdog {
 		this.notify(message);
 	}
 
+	/** Transient call failures: back off and retry instead of disabling. Notifies once per outage. */
+	private pauseAfterFailures(fp: string, model: string, reason: string, now: number): void {
+		const count = (this.pause?.count ?? 0) + 1;
+		const delay = Math.min(PAUSE_MAX_MS, PAUSE_BASE_MS * 2 ** (count - 1));
+		const first = this.pause === undefined;
+		this.pause = { fingerprint: fp, until: now + delay, count, reason };
+		if (first) this.notify(`Watchdog paused: calls failing (${reason}) after 2 consecutive failed checks for model "${model}"; retrying in ${formatDurationMs(delay)}, then with backoff`);
+	}
+
 	/** Current watchdog state for status surfaces (reads config; never throws). */
-	getState(): WatchdogState {
+	getState(now = Date.now()): WatchdogState {
 		if (this.disposed) return { state: "disabled", reason: "shut down" };
 		let config: WatchdogConfig;
 		try { config = this.getConfig(); } catch (err) { return { state: "disabled", reason: `config unreadable: ${err instanceof Error ? err.message : String(err)}` }; }
+		if (config.settingsError) return { state: "disabled", reason: config.settingsError };
 		if (!config.model) return { state: "disabled", reason: "no model configured" };
 		if (!config.enabled) return { state: "disabled", model: config.model, reason: "enabled: false in settings" };
 		if (this.disabledFingerprint !== undefined && this.disabledFingerprint === this.fingerprint(config)) {
 			return { state: "disabled", model: config.model, reason: this.disabledReason ?? "disabled after failures" };
+		}
+		if (this.pause && this.pause.fingerprint === this.fingerprint(config)) {
+			const retry = this.pause.until > now ? `retry in ${formatDurationMs(this.pause.until - now)}` : "retry due at next stall check";
+			return { state: "paused", model: config.model, reason: `${retry}; calls failing: ${this.pause.reason}` };
 		}
 		return { state: "active", model: config.model };
 	}
@@ -288,7 +310,9 @@ export class Watchdog {
 			}
 			if (!authed && sawFalse) throw new WatchdogModelResolutionError(`watchdog model "${packet.modelSpec}" has no configured auth for provider "${String(providerForAuth)}"`);
 		}
-		const thinking = packet.thinking ?? parsed.thinking;
+		const level = packet.thinking ?? parsed.thinking;
+		// pi-ai has no "off" level here: some adapters treat any non-empty value as thinking enabled.
+		const thinking = level === "off" ? undefined : level;
 		const systemPrompt = "You judge whether a coding subagent is hung or doing legit silent work. Reply with only JSON: {\"verdict\":\"hang\"|\"likely\"|\"legit\"|\"unknown\",\"evidence\":\"one line\",\"expectedRemainingSec\":number,\"suggestedNext\":\"short\"}.";
 		// No maxTokens: openai-* APIs count reasoning tokens (including default server-side
 		// reasoning when thinking is unset) against the cap, so any small cap risks empty /
@@ -354,6 +378,20 @@ export class Watchdog {
 	async sweep(now = Date.now()): Promise<void> {
 		if (this.disposed || this.sweeping) return;
 		this.sweeping = true;
+		const sweepStartedAt = Date.now();
+		let pending: Array<CandidateSnap & { text: string }> = [];
+		let flushTimer: NodeJS.Timeout | undefined;
+		// Checks run one by one and can be slow, so a report waits only briefly for others,
+		// and is dropped if its run moved on while it was queued.
+		const flush = (): void => {
+			clearTimeout(flushTimer);
+			flushTimer = undefined;
+			const live = pending.filter(({ run, generation, progressSeq }) =>
+				run.status === "running" && !run.zombie && (run.generation ?? 0) === generation && run.progress?.progressSeq === progressSeq);
+			pending = [];
+			if (this.disposed || live.length === 0) return;
+			this.wake(`<subagent-stalled count="${live.length}">\n${live.map((r) => r.text).join("\n\n")}\n</subagent-stalled>`, { watchdog: true, runIds: live.map((r) => r.run.id) });
+		};
 		try {
 			let config: WatchdogConfig;
 			try { config = this.getConfig(); } catch { return; }
@@ -363,6 +401,10 @@ export class Watchdog {
 				if (this.disabledFingerprint === fp) return; // Q-A: disabled until model+thinking changes
 				this.disabledFingerprint = undefined;
 				this.consecutiveFailures = 0;
+			}
+			if (this.pause) {
+				if (this.pause.fingerprint !== fp) { this.pause = undefined; this.consecutiveFailures = 0; }
+				else if (now < this.pause.until) return;
 			}
 			// If timer not running but sweep called manually (tests), proceed.
 			const candidates: CandidateSnap[] = [];
@@ -383,9 +425,6 @@ export class Watchdog {
 				} catch {}
 			}
 			if (candidates.length === 0) return;
-
-			const wakeBlocks: string[] = [];
-			const wakeIds: string[] = [];
 
 			for (const snap of candidates) {
 				if (this.disposed) break;
@@ -409,33 +448,34 @@ export class Watchdog {
 					ws.inFlight = false;
 				}
 				if (this.disposed) break;
-				// Revalidate after await
-				if (!run.progress || run.status !== "running" || run.zombie) continue;
-				if ((run.generation ?? 0) !== snap.generation || run.progress.progressSeq !== snap.progressSeq) continue;
 				if (!outcome) continue;
 				const { verdict, failed } = outcome;
+				// Model health is tracked before revalidation: it does not depend on the run's progress.
 
 				// Q-A resolution failure: notify once + disable until fingerprint changes. No report, no retries.
 				if (outcome.resolutionError) {
 					this.disableForFingerprint(fp, `Watchdog disabled: cannot resolve watchdog model "${config.model}": ${outcome.resolutionError} (no stall checks until the watchdog model/thinking setting changes)`, `cannot resolve model: ${outcome.resolutionError}`);
 					break;
 				}
-				// Q-A call failure (throw/timeout/stopReason error|aborted|length-no-text):
-				// one retry already happened per check; after 2 consecutive failed checks
-				// notify once + disable (same fingerprint rule). No raw-evidence wake.
+				// Call failure (throw/timeout/stopReason error|aborted|length-no-text): one retry
+				// already happened per check; after 2 consecutive failed checks pause with backoff.
+				// Once paused, each due retry is a single check. No raw-evidence wake.
 				if (failed) {
 					this.consecutiveFailures += 1;
 					if (this.consecutiveFailures >= 2) {
-						this.disableForFingerprint(fp, `Watchdog disabled: watchdog calls failing (${verdict.evidence ?? outcome.raw ?? "error"}) after 2 consecutive failed checks for model "${config.model}" (no stall checks until the watchdog model/thinking setting changes)`, `calls failing: ${verdict.evidence ?? outcome.raw ?? "error"}`);
+						this.pauseAfterFailures(fp, config.model, verdict.evidence ?? outcome.raw ?? "error", now + (Date.now() - sweepStartedAt));
 						break;
 					}
 					ws.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
 					continue;
 				}
-				// A successfully returned verdict (including verdict:"unknown" / unparseable
-				// text treated as unknown) is NOT a call failure: reset the failure streak
-				// and keep the existing unknown path below.
+				// Any returned verdict (including "unknown" / unparseable text) means the model is reachable.
 				this.consecutiveFailures = 0;
+				this.pause = undefined;
+
+				// Revalidate after await
+				if (!run.progress || run.status !== "running" || run.zombie) continue;
+				if ((run.generation ?? 0) !== snap.generation || run.progress.progressSeq !== snap.progressSeq) continue;
 
 				const escalateSnooze = (reports: number): number => {
 					if (reports <= 1) return 15 * 60 * 1000;
@@ -457,9 +497,11 @@ export class Watchdog {
 					} else if (run.parentBlocked && config.syncStallAction === "notify") {
 						this.notify(`Subagent ${run.id} (${run.agent}) stalled: ${evidenceLine}${prefix}`);
 					} else {
-						wakeBlocks.push(reportText);
-						wakeIds.push(run.id);
-						if (prefix) wakeBlocks[wakeBlocks.length - 1] = `${prefix}\n${reportText}`;
+						pending.push({ ...snap, text: prefix ? `${prefix}\n${reportText}` : reportText });
+						if (!flushTimer) {
+							flushTimer = setTimeout(flush, this.opts.reportBatchMs ?? REPORT_BATCH_MS);
+							flushTimer.unref?.();
+						}
 					}
 				};
 
@@ -481,12 +523,10 @@ export class Watchdog {
 					}
 				}
 			}
-			if (wakeBlocks.length > 0) {
-				this.wake(`<subagent-stalled count="${wakeBlocks.length}">\n${wakeBlocks.join("\n\n")}\n</subagent-stalled>`, { watchdog: true, runIds: wakeIds });
-			}
 		} catch {
 			// Watchdog must never crash the parent
 		} finally {
+			flush();
 			this.sweeping = false;
 		}
 	}

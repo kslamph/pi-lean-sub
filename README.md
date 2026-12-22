@@ -63,21 +63,29 @@ A watchdog model checks subagents that go quiet inside a tool call (or during LL
 
 Detection and reports:
 
-- Configure via the `/subagents-watchdog` TUI (model + idle times in seconds; same model list as `/subagents-models`).
+- Configure via the `/subagents-watchdog` TUI (model + idle times in seconds; same model list as `/subagents-models`). Picking a model also clears `enabled: false`.
 - Every child progress event (tool start/update/end including cumulative bash output tails, any message delta, retry backoff, compaction) updates per-run phase, idle time and in-flight tools. Runs in `waiting_reply` are skipped. Retry backoff gets `llmIdleMs` of grace after the backoff delay ends.
 - After the phase idle threshold, a bounded evidence packet (task excerpt, all in-flight tools with args/elapsed/output tails, last 8 tools, last assistant/retry excerpts, whether the parent is blocked, whether stop is expected to work) goes to the watchdog model, which returns `{verdict: hang|likely|legit|unknown, evidence, expectedRemainingSec?, suggestedNext}`. The call uses the configured thinking level, the model's default output limit, no provider retries, and no prompt caching.
-- Verdicts are revalidated after the call: any progress in the meantime discards them. `hang`/`likely` produce a report; `legit` snoozes 5–60 min; an `unknown` verdict (including an unparseable reply) rechecks after `toolIdleMs / 2` and is reported as likely after 2. Reports from one sweep are combined into a single `<subagent-stalled>` wake.
-- If the model can't be resolved (unknown id, no configured auth) or two consecutive checks fail (error, abort, timeout, or a truncated empty reply), the watchdog shows one notification and pauses until the `model`/`thinking` setting changes or pi reloads.
-- `subagent_manage status` and `list` show, for each running run, phase, idle time, in-flight tools with elapsed and a short output tail, plus one line with the watchdog state: `watchdog: active (<model>)` or `watchdog: disabled (<reason>)`.
+- Verdicts are revalidated after the call: any progress in the meantime discards them. `hang`/`likely` produce a report; `legit` snoozes 5–60 min; an `unknown` verdict (including an unparseable reply) rechecks after `toolIdleMs / 2` and is reported as likely after 2. Reports finished within 15 s of each other in one sweep are combined into a single `<subagent-stalled>` wake; a report whose run has progressed or ended by then is dropped.
+- If the model can't be resolved (unknown id, no configured auth), the watchdog shows one notification and turns off until the `model`/`thinking` setting changes or pi reloads.
+- If two consecutive checks fail (error, abort, timeout, or a truncated empty reply), the watchdog shows one notification and pauses, retrying after 5 min and then with doubling delays up to 60 min. The first successful call resumes normal checks.
+- `subagent_manage status` and `list` show, for each running run, phase, idle time, in-flight tools with elapsed and a short output tail, plus one line with the watchdog state: `watchdog: active (<model>)`, `watchdog: paused (<model>: retry in <time>; <reason>)` or `watchdog: disabled (<reason>)`.
 
 Sync calls (`async: false`):
 
 - **Stall:** with `syncStallAction: "return"` (default), a stalled sync single/resume call returns the stall report and the child keeps running in the background, waking the parent on completion. A stalled sync parallel call returns finished results, stall reports, and the number of tasks still queued; a batch wake follows when the group finishes. Both modes show a UI notification; `"notify"` keeps the sync call waiting, while `"return"` also returns the stall report.
 - **Question (always on):** when a sync child asks `contact_supervisor` for a decision, the sync call returns right away with the question and a `subagent_manage reply` hint, whatever the watchdog settings (a blocked parent can't receive the question otherwise). Replying resumes the child.
+- **Abort (Esc):** aborting a blocked sync call stops the run or group it waits for, cancels queued tasks, and returns within `stopTimeoutMs`. Runs already detached to the background keep going.
+
+A run whose last model call failed (after pi's own retries) is reported as `failed` with the model error and any partial text. Durations of a resumed run count from the resume.
 
 Bounded stop:
 
 - `subagent_manage stop` (and `stopAll`, including session shutdown) waits up to `stopTimeoutMs` for `session.abort()`. If the tool doesn't acknowledge, it returns `abort requested; tool did not acknowledge after <N>s; run marked stopped (zombie)`, and a sync call waiting on that run returns. Zombie runs stay `stopped` when their tool eventually returns and send no completion wake.
+- In a parallel group, a zombie frees its concurrency slot: queued tasks still run and the batch wake lists it as stopped. Stopping a whole group (or everything) also cancels its queued tasks.
+- Stopping a run whose session is still being created waits for creation within the same bound; its prompt never starts.
+- In a parallel call, an unknown agent rejects the whole call before anything launches; any other launch error (such as a failed worktree) is reported as that task's `failed` result while the rest continue.
+- `cleanup` of a stopped run's worktree is refused until its tool has exited.
 - `resume` of a zombie still unwinding its hung tool is refused with `Run <id> is still unwinding a hung tool; launch a fresh run instead`. Once the tool returns, resume works again.
 
 The watchdog reports; the main session verifies (`status`/`logs`) and decides whether to wait, stop, resume, or relaunch. Watchdog call errors are caught and timed out inside the watchdog.

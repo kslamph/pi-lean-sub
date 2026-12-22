@@ -101,6 +101,8 @@ export interface WatchdogConfig {
 	syncStallAction: SyncStallAction;
 	stopTimeoutMs: number;
 	sweepIntervalMs: number;
+	/** Set when settings.json exists but could not be read (all other fields are defaults). */
+	settingsError?: string;
 }
 
 /** Generic progress event emitted by child-session factories (mirrors pi session events, tolerant shapes). */
