@@ -50,9 +50,11 @@ A watchdog model checks subagents that go quiet inside a tool call (or during LL
 "subagents": { "watchdog": {
   "model": "cpa/<model>[:thinking]",  // any pi-configured model (resolved via the session's ModelRegistry)
   "thinking": "low",                    // optional; :thinking in the model spec also works
+  "enabled": true,                     // optional; false disables even with a model set
   "toolIdleMs": 300000,                 // tool-phase idle before a check (default 5m)
   "llmIdleMs": 600000,                  // llm/compaction-phase idle (default 10m)
   "checkTimeoutMs": 60000,              // watchdog call deadline (hard-raced; one retry per check)
+  "sweepIntervalMs": 20000,             // candidate scan interval, 5000–120000 ms
   "maxReportsPerEpisode": 3,            // reports per stall episode (snooze 15m → 30m → 60m)
   "syncStallAction": "return",          // "return" | "notify"
   "stopTimeoutMs": 10000                // bounded stop wait, 1000–60000 ms (applies with or without a model)
@@ -63,13 +65,13 @@ Detection and reports:
 
 - Every child progress event (tool start/update/end including cumulative bash output tails, any message delta, retry backoff, compaction) updates per-run phase, idle time and in-flight tools. Runs in `waiting_reply` are skipped. Retry backoff gets `llmIdleMs` of grace after the backoff delay ends.
 - After the phase idle threshold, a bounded evidence packet (task excerpt, all in-flight tools with args/elapsed/output tails, last 8 tools, last assistant/retry excerpts, whether the parent is blocked, whether stop is expected to work) goes to the watchdog model, which returns `{verdict: hang|likely|legit|unknown, evidence, expectedRemainingSec?, suggestedNext}`. The call uses the configured thinking level, the model's default output limit, no provider retries, and no prompt caching.
-- Verdicts are revalidated after the call: any progress in the meantime discards them. `hang`/`likely` produce a report; `legit` snoozes 5–60 min; a parsed `unknown` rechecks after `toolIdleMs / 2` and is reported as likely after 2 unknowns. Reports from one sweep are combined into a single `<subagent-stalled>` wake.
+- Verdicts are revalidated after the call: any progress in the meantime discards them. `hang`/`likely` produce a report; `legit` snoozes 5–60 min; an `unknown` verdict (including an unparseable reply) rechecks after `toolIdleMs / 2` and is reported as likely after 2. Reports from one sweep are combined into a single `<subagent-stalled>` wake.
 - If the model can't be resolved (unknown id, no configured auth) or two consecutive checks fail (error, abort, timeout, or a truncated empty reply), the watchdog shows one notification and pauses until the `model`/`thinking` setting changes or pi reloads.
 - `subagent_manage status` and `list` show, for each running run, phase, idle time, in-flight tools with elapsed and a short output tail, plus one line with the watchdog state: `watchdog: active (<model>)` or `watchdog: disabled (<reason>)`.
 
 Sync calls (`async: false`):
 
-- **Stall:** with `syncStallAction: "return"` (default), a stalled sync single/resume call returns the stall report and the child keeps running in the background, waking the parent on completion. A stalled sync parallel call returns finished results, stall reports, and the number of tasks still queued; a batch wake follows when the group finishes. With `"notify"`, a stall shows a UI notification and the sync call keeps waiting.
+- **Stall:** with `syncStallAction: "return"` (default), a stalled sync single/resume call returns the stall report and the child keeps running in the background, waking the parent on completion. A stalled sync parallel call returns finished results, stall reports, and the number of tasks still queued; a batch wake follows when the group finishes. Both modes show a UI notification; `"notify"` keeps the sync call waiting, while `"return"` also returns the stall report.
 - **Question (always on):** when a sync child asks `contact_supervisor` for a decision, the sync call returns right away with the question and a `subagent_manage reply` hint, whatever the watchdog settings (a blocked parent can't receive the question otherwise). Replying resumes the child.
 
 Bounded stop:
@@ -100,7 +102,7 @@ Measured by `npm test` (description + JSON schema + `promptSnippet`):
 | Bundled skills in `<skills>` | 2 skills, 448 chars (+9,181 if read) | **0** |
 | `before_agent_start` injection | `advertised_subagents` + `active_subagents` | **0** |
 | Runtime dependencies | 5 (`acorn`, `jiti`, `undici`, `yaml`, `@js-temporal/polyfill`) | **0** |
-| Codebase size | 349 JS files / 4.1 MB bundle | **8 TS files** |
+| Codebase size | 349 JS files / 4.1 MB bundle | **9 TS files** |
 
 ## Development
 

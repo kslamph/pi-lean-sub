@@ -35,7 +35,7 @@ export function formatWatchdogState(s: WatchdogState): string {
 	return `watchdog: disabled (${reason.replace(/\s+/g, " ").slice(0, 200)})`;
 }
 
-/** Model could not be resolved/used at check time (unknown model or no configured auth). Q-A:\n * notify once and disable until the model+thinking fingerprint changes; never a raw-evidence wake. */
+/** Model could not be resolved/used at check time (unknown model or no configured auth). Notify once and disable until the model+thinking fingerprint changes. */
 export class WatchdogModelResolutionError extends Error {
 	constructor(message: string) { super(message); this.name = "WatchdogModelResolutionError"; }
 }

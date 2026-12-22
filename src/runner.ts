@@ -1062,7 +1062,7 @@ export class SubagentManager {
 			try {
 				this.triggerStall(
 					run,
-					`<subagent-stalled id="${run.id}" agent="${run.agent}">\nRun ${run.id} (${run.agent}) stopped; tool did not acknowledge abort after ${secs} (zombie). The sync call returned; do not resume this run, launch a fresh one if needed.\n</subagent-stalled>`,
+					`<subagent-stalled id="${run.id}" agent="${run.agent}">\nRun ${run.id} (${run.agent}) stopped; tool did not acknowledge abort after ${secs} (zombie).\n</subagent-stalled>`,
 				);
 			} catch {
 				// never let stall delivery break stop
