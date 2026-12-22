@@ -2,9 +2,9 @@ import type { Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import { discoverAgents, getAgentDir, parseModelSpec, saveAgentOverride } from "./agents.ts";
+import { discoverAgents, getAgentDir, loadWatchdogConfig, parseModelSpec, saveAgentOverride, saveWatchdogConfig } from "./agents.ts";
 import { readLogTail } from "./runner.ts";
-import type { RunRecord, ThinkingLevel } from "./types.ts";
+import type { RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
 
 const DETAIL_TAIL_BYTES = 48 * 1024;
 const LIST_ROWS = 12;
@@ -585,5 +585,171 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 			saveAgentOverride(agent.name, null, agentDir);
 			ctx.ui.notify(`Reset overrides for ${agent.name}`, "info");
 		}
+	}
+}
+
+export type WatchdogSettingsRowId = "model" | "toolIdle" | "llmIdle";
+
+export interface WatchdogSettingsRow {
+	id: WatchdogSettingsRowId;
+	label: string;
+	tip: string;
+}
+
+/** Pure row model for the watchdog settings picker (idle values shown in seconds, never ms). */
+export function formatWatchdogSettingsRows(config: WatchdogConfig): WatchdogSettingsRow[] {
+	return [
+		{
+			id: "model",
+			label: `Watchdog model: ${config.model ?? "(disabled — no model)"}`,
+			tip: "Judges if a quiet subagent is hung. No model = watchdog off.",
+		},
+		{
+			id: "toolIdle",
+			label: `Tool idle: ${Math.round(config.toolIdleMs / 1000)}s`,
+			tip: "No tool progress this long -> ask watchdog model.",
+		},
+		{
+			id: "llmIdle",
+			label: `LLM idle: ${Math.round(config.llmIdleMs / 1000)}s`,
+			tip: "LLM/compaction quiet this long -> ask watchdog model.",
+		},
+	];
+}
+
+class WatchdogSettingsPicker implements Component {
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly rows: readonly WatchdogSettingsRow[];
+	private readonly done: (value: WatchdogSettingsRowId | undefined) => void;
+	private selectedIdx = 0;
+
+	constructor(tui: TUI, theme: Theme, rows: readonly WatchdogSettingsRow[], done: (value: WatchdogSettingsRowId | undefined) => void) {
+		this.tui = tui;
+		this.theme = theme;
+		this.rows = rows;
+		this.done = done;
+	}
+
+	invalidate(): void {}
+
+	handleInput(data: string): void {
+		if (matchesKey(data, "escape")) {
+			this.done(undefined);
+			return;
+		}
+		if (matchesKey(data, "enter")) {
+			this.done(this.rows[this.selectedIdx]?.id);
+			return;
+		}
+		if (matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+			if (this.rows.length > 0) this.selectedIdx = (this.selectedIdx - 1 + this.rows.length) % this.rows.length;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+			if (this.rows.length > 0) this.selectedIdx = (this.selectedIdx + 1) % this.rows.length;
+			this.tui.requestRender();
+		}
+	}
+
+	render(width: number): string[] {
+		const innerW = Math.max(20, width - 4);
+		const top = border(`╭${"─".repeat(width - 2)}╮`);
+		const bot = border(`╰${"─".repeat(width - 2)}╯`);
+		const boxLine = (text: string) => `${border("│")} ${padRight(truncateToWidth(text, innerW), innerW)} ${border("│")}`;
+
+		this.selectedIdx = this.rows.length > 0 ? Math.max(0, Math.min(this.selectedIdx, this.rows.length - 1)) : 0;
+		const header = this.theme.fg("accent", "Subagent Hang Watchdog");
+		const body = this.rows.map((row, i) => {
+			const prefix = i === this.selectedIdx ? this.theme.fg("accent", "▸ ") : "  ";
+			return `${prefix}${i === this.selectedIdx ? this.theme.fg("accent", row.label) : row.label}`;
+		});
+		const tip = this.rows[this.selectedIdx]?.tip ?? "";
+		const footer = this.theme.fg("dim", tip);
+		return [top, boxLine(header), boxLine(this.theme.fg("dim", "─".repeat(innerW))), ...body.map(boxLine), boxLine(footer), bot];
+	}
+}
+
+const WATCHDOG_DISABLED_MODEL = "(disabled — no model)";
+const WATCHDOG_IDLE_MIN_SEC = 60;
+const WATCHDOG_IDLE_MAX_SEC = 7200;
+
+/** Interactive TUI to configure the hang watchdog model and idle thresholds in settings.json. */
+export async function openWatchdogConfigTui(ctx: ExtensionContext, agentDir = getAgentDir()): Promise<void> {
+	if (!ctx.hasUI) {
+		ctx.ui.notify("Watchdog configuration TUI requires interactive UI.", "warning");
+		return;
+	}
+
+	while (true) {
+		const config = loadWatchdogConfig(agentDir);
+		const rows = formatWatchdogSettingsRows(config);
+		const picked = await ctx.ui.custom<WatchdogSettingsRowId | undefined>(
+			(tui, theme, _kb, done) => new WatchdogSettingsPicker(tui, theme, rows, done),
+			{
+				overlay: true,
+				overlayOptions: {
+					anchor: "bottom-center",
+					width: "80%",
+					minWidth: 56,
+					maxHeight: "65%",
+					margin: { bottom: 1, left: 1, right: 1 },
+				},
+			},
+		);
+		if (!picked) return;
+
+		if (picked === "model") {
+			const items = [WATCHDOG_DISABLED_MODEL, ...resolveCandidateModels(ctx)];
+			const choice = await ctx.ui.custom<string | undefined>(
+				(tui, theme, _kb, done) => new SearchablePicker(tui, theme, "Select watchdog model", items, done),
+				{
+					overlay: true,
+					overlayOptions: {
+						anchor: "bottom-center",
+						width: "80%",
+						minWidth: 56,
+						maxHeight: "65%",
+						margin: { bottom: 1, left: 1, right: 1 },
+					},
+				},
+			);
+			if (!choice) continue;
+			if (choice === WATCHDOG_DISABLED_MODEL) {
+				saveWatchdogConfig({ model: undefined }, agentDir);
+				ctx.ui.notify("♪ updated -> watchdog off (no model)", "info");
+			} else {
+				const fresh = loadWatchdogConfig(agentDir);
+				const supported = supportedThinkingLevels(resolveAgentModel(ctx, choice));
+				const patch: Partial<WatchdogConfig> = {
+					model: choice,
+					thinking: fresh.thinking && supported.includes(fresh.thinking) ? fresh.thinking : undefined,
+				};
+				saveWatchdogConfig(patch, agentDir);
+				ctx.ui.notify(`♪ updated -> ${choice}`, "info");
+			}
+			continue;
+		}
+
+		// Idle rows: prompt for seconds via ctx.ui.input(title, placeholder)
+		const isTool = picked === "toolIdle";
+		const currentSec = Math.round((isTool ? config.toolIdleMs : config.llmIdleMs) / 1000);
+		const title = isTool ? "Tool idle seconds (60-7200)" : "LLM idle seconds (60-7200)";
+		const raw = await ctx.ui.input(title, String(currentSec));
+		if (raw === undefined) continue;
+		const trimmed = raw.trim();
+		if (!trimmed) continue;
+		if (!/^\d+$/.test(trimmed)) {
+			ctx.ui.notify(`Invalid idle time "${trimmed}": enter whole seconds between ${WATCHDOG_IDLE_MIN_SEC} and ${WATCHDOG_IDLE_MAX_SEC}.`, "error");
+			continue;
+		}
+		const sec = Number.parseInt(trimmed, 10);
+		if (sec < WATCHDOG_IDLE_MIN_SEC || sec > WATCHDOG_IDLE_MAX_SEC) {
+			ctx.ui.notify(`Invalid idle time ${sec}s: must be between ${WATCHDOG_IDLE_MIN_SEC} and ${WATCHDOG_IDLE_MAX_SEC} seconds.`, "error");
+			continue;
+		}
+		saveWatchdogConfig(isTool ? { toolIdleMs: sec * 1000 } : { llmIdleMs: sec * 1000 }, agentDir);
+		ctx.ui.notify(`♪ updated -> ${sec}s`, "info");
 	}
 }

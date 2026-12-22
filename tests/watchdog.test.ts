@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { loadWatchdogConfig } from "../src/agents.ts";
+import { loadWatchdogConfig, saveWatchdogConfig } from "../src/agents.ts";
+import { formatWatchdogSettingsRows, openWatchdogConfigTui } from "../src/tui.ts";
 import { registerLeanSubagents } from "../src/index.ts";
 import { mapSessionEventToProgress, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "../src/runner.ts";
 import type { WatchdogConfig } from "../src/types.ts";
@@ -1029,3 +1030,63 @@ describe("watchdog state surfaces (S4)", () => {
 		fs.rmSync(cwd, { recursive: true, force: true });
 	});
 });
+
+describe("watchdog settings TUI rows & save", () => {
+	it("formatWatchdogSettingsRows: 3 rows in order, seconds not ms, tips", () => {
+		const rows = formatWatchdogSettingsRows(cfg({ model: "cpa/x", toolIdleMs: 180000, llmIdleMs: 600000 }));
+		assert.equal(rows.length, 3);
+		assert.deepEqual(rows.map((r) => r.id), ["model", "toolIdle", "llmIdle"]);
+		assert.match(rows[0]!.label, /Watchdog model: cpa\/x/);
+		assert.match(rows[1]!.label, /Tool idle: 180s/);
+		assert.doesNotMatch(rows[1]!.label, /180000/);
+		assert.match(rows[2]!.label, /LLM idle: 600s/);
+		assert.match(rows[0]!.tip, /hung.*watchdog off/);
+		assert.match(rows[1]!.tip, /No tool progress.*watchdog model/);
+		assert.match(rows[2]!.tip, /LLM\/compaction quiet.*watchdog model/);
+		for (const r of rows) assert.ok(r.tip.trim().length > 0);
+		const off = formatWatchdogSettingsRows(cfg({ enabled: false, model: undefined }));
+		assert.match(off[0]!.label, /\(disabled \u2014 no model\)/);
+	});
+
+	it("saveWatchdogConfig round-trip: set, seconds semantics, clear model, preserves other keys", () => {
+		const tmp = makeTempDir("pi-lean-sub-wdsave-");
+		try {
+			fs.writeFileSync(path.join(tmp, "settings.json"), JSON.stringify({ packages: ["pkg-a"], theme: "dark", subagents: { agentOverrides: { worker: { model: "cpa/w" } }, watchdog: { thinking: "low", checkTimeoutMs: 45000 } } }));
+			let c = saveWatchdogConfig({ model: "cpa/x", toolIdleMs: 180000 }, tmp);
+			assert.equal(c.enabled, true);
+			assert.equal(c.model, "cpa/x");
+			assert.equal(c.toolIdleMs, 180000);
+			assert.equal(loadWatchdogConfig(tmp).toolIdleMs, 180000);
+			// seconds semantics: caller passes sec*1000
+			c = saveWatchdogConfig({ toolIdleMs: 240 * 1000, llmIdleMs: 900 * 1000 }, tmp);
+			assert.equal(c.toolIdleMs, 240000);
+			assert.equal(c.llmIdleMs, 900000);
+			assert.equal(c.model, "cpa/x"); // preserved
+			// clear model with undefined -> disabled, other watchdog keys preserved
+			c = saveWatchdogConfig({ model: undefined }, tmp);
+			assert.equal(c.enabled, false);
+			assert.equal(c.model, undefined);
+			assert.equal(c.toolIdleMs, 240000);
+			assert.equal(c.llmIdleMs, 900000);
+			const raw = JSON.parse(fs.readFileSync(path.join(tmp, "settings.json"), "utf8"));
+			assert.equal("model" in raw.subagents.watchdog, false);
+			assert.equal(raw.subagents.watchdog.toolIdleMs, 240000);
+			assert.equal(raw.subagents.watchdog.thinking, "low");
+			assert.equal(raw.subagents.watchdog.checkTimeoutMs, 45000);
+			assert.deepEqual(raw.packages, ["pkg-a"]);
+			assert.equal(raw.theme, "dark");
+			assert.deepEqual(raw.subagents.agentOverrides, { worker: { model: "cpa/w" } });
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("openWatchdogConfigTui without UI notifies warning", async () => {
+		const notifies: string[] = [];
+		const ctx = { hasUI: false, ui: { notify: (m: string, t?: string) => notifies.push(`${t}:${m}`) } };
+		await openWatchdogConfigTui(ctx as never);
+		assert.equal(notifies.length, 1);
+		assert.match(notifies[0]!, /warning:.*requires interactive UI/);
+	});
+});
+

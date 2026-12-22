@@ -206,6 +206,42 @@ export function saveAgentOverride(
 	fs.renameSync(tmpPath, settingsPath);
 }
 
+/** Merge a patch into `subagents.watchdog` in settings.json (undefined deletes a key), preserving all other settings. Returns the normalized/clamped config. */
+export function saveWatchdogConfig(patch: Partial<WatchdogConfig>, agentDir = getAgentDir()): WatchdogConfig {
+	const settingsPath = path.join(agentDir, "settings.json");
+	fs.mkdirSync(agentDir, { recursive: true });
+	let root: Record<string, unknown> = {};
+	try {
+		const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			root = parsed as Record<string, unknown>;
+		}
+	} catch {
+		// Start fresh if settings.json doesn't exist yet
+	}
+	const subagents =
+		root.subagents && typeof root.subagents === "object" && !Array.isArray(root.subagents)
+			? { ...(root.subagents as Record<string, unknown>) }
+			: {};
+	const watchdog =
+		subagents.watchdog && typeof subagents.watchdog === "object" && !Array.isArray(subagents.watchdog)
+			? { ...(subagents.watchdog as Record<string, unknown>) }
+			: {};
+
+	for (const [key, value] of Object.entries(patch)) {
+		if (value === undefined) delete watchdog[key];
+		else watchdog[key] = value;
+	}
+
+	subagents.watchdog = watchdog;
+	root.subagents = subagents;
+
+	const tmpPath = `${settingsPath}.${process.pid}.tmp`;
+	fs.writeFileSync(tmpPath, `${JSON.stringify(root, null, 2)}\n`, "utf8");
+	fs.renameSync(tmpPath, settingsPath);
+	return loadWatchdogConfig(agentDir);
+}
+
 export function discoverAgents(options: { cwd: string; agentDir?: string; includeDisabled?: boolean }): AgentDef[] {
 	const agentDir = options.agentDir ?? getAgentDir();
 	const byName = new Map<string, AgentDef>();

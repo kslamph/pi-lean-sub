@@ -63,6 +63,7 @@ A watchdog model checks subagents that go quiet inside a tool call (or during LL
 
 Detection and reports:
 
+- Configure via the `/subagents-watchdog` TUI (model + idle times in seconds; same model list as `/subagents-models`).
 - Every child progress event (tool start/update/end including cumulative bash output tails, any message delta, retry backoff, compaction) updates per-run phase, idle time and in-flight tools. Runs in `waiting_reply` are skipped. Retry backoff gets `llmIdleMs` of grace after the backoff delay ends.
 - After the phase idle threshold, a bounded evidence packet (task excerpt, all in-flight tools with args/elapsed/output tails, last 8 tools, last assistant/retry excerpts, whether the parent is blocked, whether stop is expected to work) goes to the watchdog model, which returns `{verdict: hang|likely|legit|unknown, evidence, expectedRemainingSec?, suggestedNext}`. The call uses the configured thinking level, the model's default output limit, no provider retries, and no prompt caching.
 - Verdicts are revalidated after the call: any progress in the meantime discards them. `hang`/`likely` produce a report; `legit` snoozes 5–60 min; an `unknown` verdict (including an unparseable reply) rechecks after `toolIdleMs / 2` and is reported as likely after 2. Reports from one sweep are combined into a single `<subagent-stalled>` wake.

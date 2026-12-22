@@ -10,7 +10,7 @@ import {
 	SubagentManageParams,
 	SubagentParams,
 } from "./schemas.ts";
-import { openModelConfigTui, renderProgressTreeLines, SubagentDock } from "./tui.ts";
+import { openModelConfigTui, openWatchdogConfigTui, renderProgressTreeLines, SubagentDock } from "./tui.ts";
 import type { RunRecord } from "./types.ts";
 
 const STATUS_KEY = "pi-lean-sub";
@@ -354,6 +354,7 @@ export function registerLeanSubagents(
 			}
 			const subcommands = [
 				{ value: "models", label: "models", description: "Configure per-agent model, thinking, and enabled state" },
+				{ value: "watchdog", label: "watchdog", description: "Configure hang watchdog model and idle thresholds" },
 				{ value: "list", label: "list", description: "Print available agents and recent runs" },
 				{ value: "stop ", label: "stop <id>", description: "Stop one active subagent by ID" },
 				{ value: "stop-all", label: "stop-all", description: "Stop all active subagents" },
@@ -366,6 +367,10 @@ export function registerLeanSubagents(
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			if (parts[0] === "models") {
 				await openModelConfigTui(ctx, options?.agentDir);
+				return;
+			}
+			if (parts[0] === "watchdog") {
+				await openWatchdogConfigTui(ctx, options?.agentDir);
 				return;
 			}
 			if (parts[0] === "list") {
@@ -401,6 +406,14 @@ export function registerLeanSubagents(
 		async handler(_args, ctx) {
 			lastCtx = ctx; captureRegistry(ctx);
 			await openModelConfigTui(ctx, options?.agentDir);
+		},
+	});
+
+	pi.registerCommand("subagents-watchdog", {
+		description: "Configure subagent hang watchdog: model and idle thresholds in settings.json",
+		async handler(_args, ctx) {
+			lastCtx = ctx; captureRegistry(ctx);
+			await openWatchdogConfigTui(ctx, options?.agentDir);
 		},
 	});
 
