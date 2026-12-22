@@ -41,6 +41,44 @@ Or add `"npm:pi-lean-sub"` to `packages` in `~/.pi/agent/settings.json` (remove 
 | `logs` | Reads bounded tail of `.pi/subagents/<id>.log` (`maxBytes`, default 16 KiB, max 50 KiB). |
 | `cleanup` | Removes a finished run's git worktree (`message: "delete-branch"` also deletes the branch). |
 
+## Hang Watchdog (optional)
+
+A watchdog model checks subagents that go quiet inside a tool call (or during LLM streaming, compaction, or retry backoff) and reports suspected hangs to the main session. It runs only when `subagents.watchdog.model` is set.
+
+```jsonc
+// ~/.pi/agent/settings.json
+"subagents": { "watchdog": {
+  "model": "cpa/<model>[:thinking]",  // any pi-configured model (resolved via the session's ModelRegistry)
+  "thinking": "low",                    // optional; :thinking in the model spec also works
+  "toolIdleMs": 300000,                 // tool-phase idle before a check (default 5m)
+  "llmIdleMs": 600000,                  // llm/compaction-phase idle (default 10m)
+  "checkTimeoutMs": 60000,              // watchdog call deadline (hard-raced; one retry per check)
+  "maxReportsPerEpisode": 3,            // reports per stall episode (snooze 15m → 30m → 60m)
+  "syncStallAction": "return",          // "return" | "notify"
+  "stopTimeoutMs": 10000                // bounded stop wait, 1000–60000 ms (applies with or without a model)
+} }
+```
+
+Detection and reports:
+
+- Every child progress event (tool start/update/end including cumulative bash output tails, any message delta, retry backoff, compaction) updates per-run phase, idle time and in-flight tools. Runs in `waiting_reply` are skipped. Retry backoff gets `llmIdleMs` of grace after the backoff delay ends.
+- After the phase idle threshold, a bounded evidence packet (task excerpt, all in-flight tools with args/elapsed/output tails, last 8 tools, last assistant/retry excerpts, whether the parent is blocked, whether stop is expected to work) goes to the watchdog model, which returns `{verdict: hang|likely|legit|unknown, evidence, expectedRemainingSec?, suggestedNext}`. The call uses the configured thinking level, the model's default output limit, no provider retries, and no prompt caching.
+- Verdicts are revalidated after the call: any progress in the meantime discards them. `hang`/`likely` produce a report; `legit` snoozes 5–60 min; a parsed `unknown` rechecks after `toolIdleMs / 2` and is reported as likely after 2 unknowns. Reports from one sweep are combined into a single `<subagent-stalled>` wake.
+- If the model can't be resolved (unknown id, no configured auth) or two consecutive checks fail (error, abort, timeout, or a truncated empty reply), the watchdog shows one notification and pauses until the `model`/`thinking` setting changes or pi reloads.
+- `subagent_manage status` and `list` show, for each running run, phase, idle time, in-flight tools with elapsed and a short output tail, plus one line with the watchdog state: `watchdog: active (<model>)` or `watchdog: disabled (<reason>)`.
+
+Sync calls (`async: false`):
+
+- **Stall:** with `syncStallAction: "return"` (default), a stalled sync single/resume call returns the stall report and the child keeps running in the background, waking the parent on completion. A stalled sync parallel call returns finished results, stall reports, and the number of tasks still queued; a batch wake follows when the group finishes. With `"notify"`, a stall shows a UI notification and the sync call keeps waiting.
+- **Question (always on):** when a sync child asks `contact_supervisor` for a decision, the sync call returns right away with the question and a `subagent_manage reply` hint, whatever the watchdog settings (a blocked parent can't receive the question otherwise). Replying resumes the child.
+
+Bounded stop:
+
+- `subagent_manage stop` (and `stopAll`, including session shutdown) waits up to `stopTimeoutMs` for `session.abort()`. If the tool doesn't acknowledge, it returns `abort requested; tool did not acknowledge after <N>s; run marked stopped (zombie)`, and a sync call waiting on that run returns. Zombie runs stay `stopped` when their tool eventually returns and send no completion wake.
+- `resume` of a zombie still unwinding its hung tool is refused with `Run <id> is still unwinding a hung tool; launch a fresh run instead`. Once the tool returns, resume works again.
+
+The watchdog reports; the main session verifies (`status`/`logs`) and decides whether to wait, stop, resume, or relaunch. Watchdog call errors are caught and timed out inside the watchdog.
+
 ## Built-in Agents
 
 `worker`, `reviewer`, `oracle`, `researcher` — concise prompts (~400–650 chars each). Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.

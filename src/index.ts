@@ -1,5 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readLogTail, SubagentManager, type ChildSessionFactory } from "./runner.ts";
+import { formatProgressSummary, readLogTail, SubagentManager, syncEarlyReturnNote, syncParallelEarlyReturnNote, type ChildSessionFactory } from "./runner.ts";
+import { loadWatchdogConfig } from "./agents.ts";
+import { formatWatchdogState, Watchdog, type WatchdogCompleteFn } from "./watchdog.ts";
 import {
 	SUBAGENT_DESCRIPTION,
 	SUBAGENT_MANAGE_DESCRIPTION,
@@ -17,24 +19,34 @@ const WAKE_CUSTOM_TYPE = "pi-lean-sub-wake";
 
 function formatRunLine(r: RunRecord): string {
 	const dur = ((r.endedAt ?? Date.now()) - r.startedAt) / 1000;
-	const extra =
-		r.status === "waiting_reply" && r.pendingQuestion
-			? ` — QUESTION: ${r.pendingQuestion.question.slice(0, 120)}`
-			: r.worktree && !r.worktree.cleaned
-				? ` — branch:${r.worktree.branch}`
-				: "";
+	let extra = "";
+	if (r.status === "waiting_reply" && r.pendingQuestion) extra = ` — QUESTION: ${r.pendingQuestion.question.slice(0, 120)}`;
+	else if (r.worktree && !r.worktree.cleaned) extra = ` — branch:${r.worktree.branch}`;
+	if (r.status === "running") {
+		const summary = formatProgressSummary(r);
+		if (summary) extra += ` · ${summary}`;
+		const firstTool = r.progress ? [...r.progress.inFlight.values()][0] : undefined;
+		if (firstTool) extra += ` · ${firstTool.name} ${firstTool.argsFull.slice(0, 80)}`;
+		const tail = firstTool?.outputTail;
+		if (tail) extra += ` · tail:${tail.slice(-120).replace(/\s+/g, " ")}`;
+	}
+	if (r.zombie) extra += " · zombie";
 	return `- ${r.id} [${r.status}] ${r.agent} (${r.label}, ${dur.toFixed(1)}s)${extra}`;
 }
 
 export function registerLeanSubagents(
 	pi: ExtensionAPI,
-	options?: { factory?: ChildSessionFactory; agentDir?: string },
-): { manager: SubagentManager } {
+	options?: { factory?: ChildSessionFactory; agentDir?: string; watchdog?: { completeFn?: WatchdogCompleteFn; getRegistry?: () => unknown; getConfig?: () => import("./types.ts").WatchdogConfig } },
+): { manager: SubagentManager; watchdog?: Watchdog } {
 	let lastCtx: ExtensionContext | undefined;
 	let disposed = false;
 	let treeCollapsed = false;
 	let dockOpen = false;
 	let refreshTimer: NodeJS.Timeout | undefined;
+	let capturedRegistry: unknown;
+	let watchdog: Watchdog | undefined;
+	const captureRegistry = (ctx: ExtensionContext | undefined) => { try { if (ctx) capturedRegistry = ctx.modelRegistry; } catch {} };
+	const sendWake = (content: string, details: Record<string, unknown>) => { if (disposed) return; try { pi.sendMessage({ customType: WAKE_CUSTOM_TYPE, content, display: true, details }, { deliverAs: "followUp", triggerTurn: true }); } catch {} };
 
 	const stopRefreshTimer = () => {
 		if (refreshTimer) {
@@ -70,7 +82,7 @@ export function registerLeanSubagents(
 	};
 
 	const openInspector = async (ctx: ExtensionContext): Promise<void> => {
-		lastCtx = ctx;
+		lastCtx = ctx; captureRegistry(ctx);
 		if (!ctx.hasUI) {
 			const agents = manager.listAgents(ctx.cwd || process.cwd());
 			const runs = manager.listRuns();
@@ -122,24 +134,25 @@ export function registerLeanSubagents(
 		agentDir: options?.agentDir,
 		callbacks: {
 			onStateChange: () => updateUi(),
-			onWake: (content, details) => {
-				if (disposed) return;
-				try {
-					pi.sendMessage(
-						{
-							customType: WAKE_CUSTOM_TYPE,
-							content,
-							display: true,
-							details,
-						},
-						{ deliverAs: "followUp", triggerTurn: true },
-					);
-				} catch {
-					// Ignore wake delivery failure if session is already closing
-				}
-			},
+			onWake: (content, details) => sendWake(content, details),
 		},
 	});
+
+	watchdog = new Watchdog(manager, {
+		getConfig: options?.watchdog?.getConfig ?? (() => loadWatchdogConfig(options?.agentDir)),
+		getRegistry: options?.watchdog?.getRegistry ?? (() => capturedRegistry),
+		completeFn: options?.watchdog?.completeFn,
+		onWake: (msg, details) => sendWake(msg, details ?? {}),
+		notify: (msg) => { try { if (lastCtx?.hasUI) lastCtx.ui.notify(msg, "warning"); } catch {} },
+	});
+
+	const watchdogLine = (): string => {
+		try {
+			return watchdog ? formatWatchdogState(watchdog.getState()) : "watchdog: disabled (not initialized)";
+		} catch {
+			return "watchdog: disabled (state unavailable)";
+		}
+	};
 
 	pi.registerTool({
 		name: "subagent",
@@ -148,7 +161,7 @@ export function registerLeanSubagents(
 		promptSnippet: SUBAGENT_SNIPPET,
 		parameters: SubagentParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			lastCtx = ctx;
+			lastCtx = ctx; captureRegistry(ctx);
 			const isAsync = params.async ?? true;
 			const baseCwd = ctx.cwd || process.cwd();
 
@@ -158,14 +171,15 @@ export function registerLeanSubagents(
 						return { isError: true, content: [{ type: "text", text: "resume requires a non-empty task message." }], details: {} };
 					}
 					const run = await manager.resumeRun(params.resume, params.task, isAsync, ctx, baseCwd);
+					const earlyNote = isAsync ? "" : syncEarlyReturnNote(run);
 					const text = isAsync
 						? `Resumed ${run.id} (${run.agent}) in background. You will be woken on completion.`
-						: manager.formatCompactResult(run);
+						: manager.formatCompactResult(run) + (earlyNote ? `\n${earlyNote}` : "");
 					return { content: [{ type: "text", text }], details: { runId: run.id, status: run.status } };
 				}
 
 				if (params.tasks && params.tasks.length > 0) {
-					const { groupId, runs } = await manager.launchParallel(params.tasks, isAsync, ctx, baseCwd);
+					const { groupId, runs, queued } = await manager.launchParallel(params.tasks, isAsync, ctx, baseCwd);
 					if (isAsync) {
 						const sharedCwd = new Map<string, number>();
 						for (const t of params.tasks) {
@@ -183,7 +197,9 @@ export function registerLeanSubagents(
 						];
 						return { content: [{ type: "text", text: lines.join("\n") }], details: { groupId, runIds: runs.map((r) => r.id) } };
 					}
-					const summary = manager.formatResults(runs);
+					const parNote = syncParallelEarlyReturnNote(groupId, queued ?? Math.max(0, params.tasks.length - runs.length), runs);
+					const earlyNote = runs.map((r) => syncEarlyReturnNote(r)).find(Boolean) ?? "";
+					const summary = manager.formatResults(runs) + (parNote ? `\n${parNote}` : "") + (earlyNote ? `\n${earlyNote}` : "");
 					return { content: [{ type: "text", text: summary }], details: { groupId, runIds: runs.map((r) => r.id) } };
 				}
 
@@ -217,8 +233,9 @@ export function registerLeanSubagents(
 					};
 				}
 
+				const earlyNote = syncEarlyReturnNote(run);
 				return {
-					content: [{ type: "text", text: manager.formatCompactResult(run) }],
+					content: [{ type: "text", text: manager.formatCompactResult(run) + (earlyNote ? `\n${earlyNote}` : "") }],
 					details: { runId: run.id, agent: run.agent, status: run.status },
 				};
 			} catch (err) {
@@ -235,7 +252,7 @@ export function registerLeanSubagents(
 		promptSnippet: SUBAGENT_MANAGE_SNIPPET,
 		parameters: SubagentManageParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			lastCtx = ctx;
+			lastCtx = ctx; captureRegistry(ctx);
 			const baseCwd = ctx.cwd || process.cwd();
 
 			try {
@@ -248,7 +265,7 @@ export function registerLeanSubagents(
 						);
 						const runLines = runs.length > 0 ? runs.slice(0, 20).map(formatRunLine) : ["(none)"];
 						return {
-							content: [{ type: "text", text: `Agents:\n${agentLines.join("\n")}\n\nRuns:\n${runLines.join("\n")}` }],
+							content: [{ type: "text", text: `Agents:\n${agentLines.join("\n")}\n\nRuns:\n${runLines.join("\n")}\n\n${watchdogLine()}` }],
 							details: { agentCount: agents.length, runCount: runs.length },
 						};
 					}
@@ -257,14 +274,14 @@ export function registerLeanSubagents(
 						if (params.id) {
 							const group = manager.resolveGroup(params.id);
 							if (group.length > 0) {
-								return { content: [{ type: "text", text: group.map(formatRunLine).join("\n") }], details: { groupId: params.id, runIds: group.map((r) => r.id) } };
+								return { content: [{ type: "text", text: `${group.map(formatRunLine).join("\n")}\n${watchdogLine()}` }], details: { groupId: params.id, runIds: group.map((r) => r.id) } };
 							}
 							const run = manager.resolveRun(params.id);
 							if (!run) return { isError: true, content: [{ type: "text", text: `Unknown run ID "${params.id}".` }], details: {} };
-							return { content: [{ type: "text", text: manager.formatCompactResult(run) }], details: { runId: run.id, status: run.status } };
+							return { content: [{ type: "text", text: `${manager.formatCompactResult(run)}\n${watchdogLine()}` }], details: { runId: run.id, status: run.status } };
 						}
 						const runs = manager.listRuns();
-						const text = runs.length > 0 ? runs.slice(0, 20).map(formatRunLine).join("\n") : "No subagent runs in this session.";
+						const text = `${runs.length > 0 ? runs.slice(0, 20).map(formatRunLine).join("\n") : "No subagent runs in this session."}\n${watchdogLine()}`;
 						return { content: [{ type: "text", text }], details: { count: runs.length } };
 					}
 
@@ -345,7 +362,7 @@ export function registerLeanSubagents(
 			return subcommands.filter((c) => c.value.startsWith(lower) || c.label.startsWith(lower));
 		},
 		async handler(args, ctx) {
-			lastCtx = ctx;
+			lastCtx = ctx; captureRegistry(ctx);
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			if (parts[0] === "models") {
 				await openModelConfigTui(ctx, options?.agentDir);
@@ -382,7 +399,7 @@ export function registerLeanSubagents(
 	pi.registerCommand("subagents-models", {
 		description: "Configure per-agent model, thinking level, and enabled state in settings.json",
 		async handler(_args, ctx) {
-			lastCtx = ctx;
+			lastCtx = ctx; captureRegistry(ctx);
 			await openModelConfigTui(ctx, options?.agentDir);
 		},
 	});
@@ -397,24 +414,25 @@ export function registerLeanSubagents(
 	pi.registerShortcut("alt+t", {
 		description: "Collapse/expand live subagent progress tree",
 		handler(ctx) {
-			lastCtx = ctx;
+			lastCtx = ctx; captureRegistry(ctx);
 			treeCollapsed = !treeCollapsed;
 			updateUi(ctx);
 		},
 	});
 
 	pi.on("session_start", (_ev, ctx) => {
-		lastCtx = ctx;
+		lastCtx = ctx; captureRegistry(ctx);
 		updateUi(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
 		disposed = true;
 		stopRefreshTimer();
+		try { watchdog?.stop(); } catch {}
 		await manager.stopAll();
 	});
 
-	return { manager };
+	return { manager, watchdog };
 }
 
 export default function piLeanSubagents(pi: ExtensionAPI): void {

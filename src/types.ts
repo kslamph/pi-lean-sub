@@ -48,6 +48,88 @@ export interface RunSessionHandle {
 	dispose: () => void;
 }
 
+export type ProgressPhase = "llm" | "tool" | "retry_backoff" | "compaction" | "idle";
+
+export interface InFlightTool {
+	toolCallId: string;
+	name: string;
+	argsFull: string;
+	argsExcerpt?: string;
+	startedAt: number;
+	lastUpdateAt: number;
+	outputTail: string;
+	parentToolCallId?: string;
+}
+
+export interface ToolHistoryEntry {
+	name: string;
+	argsExcerpt: string;
+	durationMs: number;
+	isError: boolean;
+}
+
+export interface RunProgress {
+	phase: ProgressPhase;
+	lastProgressAt: number;
+	progressSeq: number;
+	quietUntil?: number;
+	inFlight: Map<string, InFlightTool>;
+	history: ToolHistoryEntry[];
+	lastAssistantExcerpt: string;
+	lastRetry?: { attempt: number; maxAttempts: number; delayMs: number; errorMessage: string };
+}
+
+export interface WatchdogRunState {
+	episode: number;
+	reports: number;
+	nextCheckAt: number;
+	inFlight: boolean;
+	unknownCount: number;
+	notifiedUnavailable?: boolean;
+}
+
+export type SyncStallAction = "return" | "notify";
+
+export interface WatchdogConfig {
+	enabled: boolean;
+	model?: string;
+	thinking?: ThinkingLevel;
+	toolIdleMs: number;
+	llmIdleMs: number;
+	checkTimeoutMs: number;
+	maxReportsPerEpisode: number;
+	syncStallAction: SyncStallAction;
+	stopTimeoutMs: number;
+	sweepIntervalMs: number;
+}
+
+/** Generic progress event emitted by child-session factories (mirrors pi session events, tolerant shapes). */
+export interface ProgressEvent {
+	type: string;
+	toolCallId?: string;
+	toolName?: string;
+	name?: string;
+	args?: unknown;
+	partialResult?: unknown;
+	result?: unknown;
+	isError?: boolean;
+	durationMs?: number;
+	parentToolCallId?: string;
+	attempt?: number;
+	maxAttempts?: number;
+	delayMs?: number;
+	errorMessage?: string;
+	success?: boolean;
+	reason?: string;
+	aborted?: boolean;
+	willRetry?: boolean;
+	assistantText?: string;
+	text?: string;
+	assistantMessageEvent?: { type?: string; delta?: string; text?: string; thinking?: string };
+	message?: { role?: string; content?: unknown };
+	[key: string]: unknown;
+}
+
 export interface RunRecord {
 	id: string;
 	agent: string;
@@ -73,6 +155,12 @@ export interface RunRecord {
 	currentTool?: string;
 	lastActivity?: string;
 	toolCalls: number;
+	progress?: RunProgress;
+	generation?: number;
+	parentBlocked?: boolean;
+	zombie?: boolean;
+	watchdog?: WatchdogRunState;
+	stalledReport?: string;
 }
 
 export interface SingleTaskInput {

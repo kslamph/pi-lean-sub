@@ -9,8 +9,8 @@ import {
 	type ExtensionContext,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { discoverAgents, getAgentDir, normalizeThinking, parseModelSpec, resolveAgent } from "./agents.ts";
-import type { AgentDef, RunRecord, RunSessionHandle, SingleTaskInput, ThinkingLevel } from "./types.ts";
+import { discoverAgents, getAgentDir, loadWatchdogConfig, normalizeThinking, parseModelSpec, resolveAgent, STOP_TIMEOUT_MAX_MS, STOP_TIMEOUT_MIN_MS } from "./agents.ts";
+import type { AgentDef, InFlightTool, ProgressEvent, ProgressPhase, RunProgress, RunRecord, RunSessionHandle, SingleTaskInput, ThinkingLevel } from "./types.ts";
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "./worktree.ts";
 
 const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
@@ -30,6 +30,7 @@ export interface ChildSessionFactoryInput {
 	contactSupervisorTool: ToolDefinition;
 	onTextDelta: (text: string) => void;
 	onToolEvent?: (ev: { type: "start" | "end"; toolName: string; detail?: string }) => void;
+	onProgress?: (ev: ProgressEvent) => void;
 }
 
 export type ChildSessionFactory = (input: ChildSessionFactoryInput) => Promise<{
@@ -40,6 +41,102 @@ export type ChildSessionFactory = (input: ChildSessionFactoryInput) => Promise<{
 export interface RunnerCallbacks {
 	onWake?: (message: string, details: Record<string, unknown>) => void;
 	onStateChange?: () => void;
+	onRunStarted?: () => void;
+	onRunEnded?: () => void;
+}
+
+export interface WatchdogHooks {
+	ensureStarted: () => void;
+	maybeStop: () => void;
+}
+
+export function formatDurationMs(ms: number): string {
+	const secs = Math.max(0, Math.floor(ms / 1000));
+	if (secs < 60) return `${secs}s`;
+	const m = Math.floor(secs / 60);
+	const s = secs % 60;
+	if (m < 60) return `${m}m${s.toString().padStart(2, "0")}s`;
+	const h = Math.floor(m / 60);
+	return `${h}h${(m % 60).toString().padStart(2, "0")}m`;
+}
+
+function stringifyArgs(args: unknown, max = 4000): string {
+	if (args === undefined || args === null) return "";
+	if (typeof args === "string") return args.slice(0, max);
+	try {
+		return JSON.stringify(args)?.slice(0, max) ?? "";
+	} catch {
+		return String(args).slice(0, max);
+	}
+}
+
+function extractPartialText(partial: unknown): string {
+	if (partial === undefined || partial === null) return "";
+	if (typeof partial === "string") return partial;
+	if (typeof partial === "object") {
+		const rec = partial as Record<string, unknown>;
+		if (Array.isArray(rec.content)) {
+			return rec.content
+				.map((c) => {
+					if (typeof c === "string") return c;
+					if (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string") return (c as { text: string }).text;
+					return "";
+				})
+				.join("");
+		}
+		for (const key of ["output", "text", "delta"]) {
+			if (typeof rec[key] === "string") return rec[key] as string;
+		}
+		try { return JSON.stringify(partial) ?? ""; } catch { return ""; }
+	}
+	return String(partial);
+}
+
+export function makeRunProgress(now = Date.now()): RunProgress {
+	return { phase: "idle", lastProgressAt: now, progressSeq: 0, inFlight: new Map(), history: [], lastAssistantExcerpt: "" };
+}
+
+function summarizeArgs60(argsFull: string): string {
+	if (!argsFull) return "";
+	try {
+		const parsed = JSON.parse(argsFull) as Record<string, unknown>;
+		for (const key of ["path", "file", "command", "pattern", "query", "url", "message"]) {
+			if (typeof parsed[key] === "string" && parsed[key]) return (parsed[key] as string).replace(/\s+/g, " ").slice(0, 60);
+		}
+	} catch { /* fall through */ }
+	return argsFull.replace(/\s+/g, " ").slice(0, 60);
+}
+
+/** One-line progress summary for status surfaces. */
+export function formatProgressSummary(run: RunRecord, now = Date.now()): string {
+	const p = run.progress;
+	if (!p) return run.currentTool ? `tool=${run.currentTool}` : "";
+	const idle = formatDurationMs(now - p.lastProgressAt);
+	const parts = [`phase=${p.phase}`, `idle=${idle}`];
+	if (p.inFlight.size > 0) {
+		const tools = [...p.inFlight.values()].map((t) => `${t.name}(${formatDurationMs(now - t.startedAt)})`);
+		parts.push(`in-flight=${tools.join(",")}`);
+	}
+	if (run.zombie) parts.push("zombie");
+	return parts.join(" ");
+}
+
+export function formatStallReport(run: RunRecord, evidence?: string, suggestedNext?: string, now = Date.now()): string {
+	const p = run.progress;
+	const lines = [`<subagent-stalled id="${run.id}" agent="${run.agent}">`];
+	lines.push(`Run ${run.id} (${run.agent}) appears stalled.`);
+	if (p) {
+		lines.push(`phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
+		for (const t of p.inFlight.values()) {
+			lines.push(`in-flight tool: ${t.name} args=${t.argsFull.slice(0, 1000)} elapsed=${formatDurationMs(now - t.startedAt)} idle=${formatDurationMs(now - t.lastUpdateAt)}${t.parentToolCallId ? ` parentToolCallId=${t.parentToolCallId}` : ""}`);
+			if (t.outputTail) lines.push(`output tail: ${t.outputTail.slice(-500).replace(/\s+/g, " ")}`);
+		}
+	}
+	if (evidence) lines.push(`evidence: ${evidence}`);
+	if (suggestedNext) lines.push(`suggested: ${suggestedNext}`);
+	lines.push(`Verify with subagent_manage({ action: "status", id: "${run.id}" }) / logs; stop is bounded, then resume if needed.`);
+	lines.push(`</subagent-stalled>`);
+	return lines.join("\n");
 }
 
 function shortId(): string {
@@ -95,6 +192,55 @@ export function readLogTail(logFile: string, maxBytes = 16_384): string {
 	}
 }
 
+/** Pure mapping from a pi-coding-agent session event (1.10.0 shapes) to a ProgressEvent. */
+export function mapSessionEventToProgress(event: unknown, lastAssistantText?: string): ProgressEvent | null {
+	if (!event || typeof event !== "object") return null;
+	const e = event as Record<string, unknown>;
+	const type = typeof e.type === "string" ? e.type : "";
+	if (!type) return null;
+	switch (type) {
+		case "agent_start": case "turn_start": case "message_start": case "agent_end": case "turn_end":
+			return { type };
+		case "message_update": {
+			const ae = (event as { assistantMessageEvent?: { type?: string; delta?: string; text?: string; thinking?: string } }).assistantMessageEvent;
+			return { type, assistantMessageEvent: ae, text: ae?.type === "text_delta" && typeof ae.delta === "string" ? ae.delta : typeof ae?.text === "string" ? ae.text : undefined };
+		}
+		case "message_end": {
+			const message = (event as { message?: { role?: string; content?: unknown } }).message;
+			const txt = lastAssistantText || (message ? extractAssistantText([message]) : "");
+			return { type, assistantText: txt || undefined, message: message as ProgressEvent["message"] };
+		}
+		case "tool_execution_start":
+			return { type, toolCallId: String(e.toolCallId ?? ""), toolName: String(e.toolName ?? ""), args: e.args, parentToolCallId: e.parentToolCallId ? String(e.parentToolCallId) : undefined };
+		case "tool_execution_update":
+			return { type, toolCallId: String(e.toolCallId ?? ""), toolName: String(e.toolName ?? ""), args: e.args, partialResult: e.partialResult, parentToolCallId: e.parentToolCallId ? String(e.parentToolCallId) : undefined };
+		case "tool_execution_end":
+			return { type, toolCallId: String(e.toolCallId ?? ""), toolName: String(e.toolName ?? ""), isError: e.isError === true, durationMs: typeof e.durationMs === "number" ? e.durationMs : undefined, result: e.result, parentToolCallId: e.parentToolCallId ? String(e.parentToolCallId) : undefined };
+		case "auto_retry_start":
+			return { type, attempt: typeof e.attempt === "number" ? e.attempt : undefined, maxAttempts: typeof e.maxAttempts === "number" ? e.maxAttempts : undefined, delayMs: typeof e.delayMs === "number" ? e.delayMs : undefined, errorMessage: typeof e.errorMessage === "string" ? e.errorMessage : undefined };
+		case "auto_retry_end":
+			return { type, success: e.success === true, attempt: typeof e.attempt === "number" ? e.attempt : undefined };
+		case "compaction_start":
+			return { type, reason: typeof e.reason === "string" ? e.reason : undefined };
+		case "compaction_end":
+			return { type, aborted: e.aborted === true, willRetry: e.willRetry === true };
+		default:
+			return null;
+	}
+}
+
+/** Note appended to sync single/resume results when the call returned early (child still running). */
+export function syncEarlyReturnNote(run: RunRecord): string {
+	if (run.status !== "running" && run.status !== "waiting_reply") return "";
+	return "Note: this call returned early due to a suspected stall; the child KEEPS RUNNING in the background and you will be woken on completion. Do not relaunch a duplicate (resume/status will show it running).";
+}
+
+/** Note appended to a sync-parallel early return. */
+export function syncParallelEarlyReturnNote(groupId: string, queued: number, runs: readonly RunRecord[]): string {
+	if (!runs.some((r) => r.status === "running" || r.status === "waiting_reply")) return "";
+	return `${queued} task(s) still queued behind maxConc; a batch wake for group ${groupId} follows when all tasks in the group finish.`;
+}
+
 function needsExtensionTools(tools: readonly string[] | undefined): boolean {
 	if (!tools || tools.length === 0) return false;
 	return tools.some((t) => !BUILTIN_TOOLS.has(t));
@@ -129,7 +275,7 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 	handle: RunSessionHandle;
 	getFinalText: () => string;
 }> {
-	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta, onToolEvent } = input;
+	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta, onToolEvent, onProgress } = input;
 	const agentDir = getAgentDir();
 	const loadExtensions = needsExtensionTools(agent.tools);
 
@@ -189,20 +335,27 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 		return undefined;
 	};
 	const unsubscribe = session.subscribe((event) => {
-		if (event.type === "tool_execution_start") {
-			const e = event as { toolName?: string; args?: unknown };
-			if (e.toolName) onToolEvent?.({ type: "start", toolName: e.toolName, detail: summarizeToolArgs(e.args) });
-		} else if (event.type === "tool_execution_end") {
-			const e = event as { toolName?: string };
-			if (e.toolName) onToolEvent?.({ type: "end", toolName: e.toolName });
-		} else if (event.type === "message_update") {
-			const ae = event.assistantMessageEvent;
-			if (ae && ae.type === "text_delta" && typeof ae.delta === "string") {
-				onTextDelta(ae.delta);
+		try {
+			const e = event as unknown as Record<string, unknown>;
+			const type = typeof e.type === "string" ? e.type : "";
+			// Legacy tool/text callbacks (kept for compat; manager uses onProgress when present)
+			if (!onProgress && type === "tool_execution_start" && typeof e.toolName === "string") {
+				onToolEvent?.({ type: "start", toolName: e.toolName, detail: summarizeToolArgs(e.args) });
+			} else if (!onProgress && type === "tool_execution_end" && typeof e.toolName === "string") {
+				onToolEvent?.({ type: "end", toolName: e.toolName });
+		} else if (type === "message_update") {
+				const ae = (event as unknown as { assistantMessageEvent?: { type?: string; delta?: string } }).assistantMessageEvent;
+				if (ae && ae.type === "text_delta" && typeof ae.delta === "string") onTextDelta(ae.delta);
 			}
-		} else if (event.type === "message_end" && event.message?.role === "assistant") {
-			const txt = extractAssistantText([event.message]);
-			if (txt) lastAssistantText = txt;
+			if (type === "message_end" && (event as unknown as { message?: { role?: string } }).message?.role === "assistant") {
+				const txt = extractAssistantText([(event as unknown as { message: never }).message]);
+				if (txt) lastAssistantText = txt;
+			}
+			if (!onProgress) return;
+			const mapped = mapSessionEventToProgress(event, lastAssistantText);
+			if (mapped) onProgress(mapped);
+		} catch {
+			// Progress reporting must never break the child session
 		}
 	});
 
@@ -229,11 +382,167 @@ export class SubagentManager {
 	private readonly factory: ChildSessionFactory;
 	private readonly callbacks: RunnerCallbacks;
 	private readonly agentDir?: string;
+	private watchdogHooks?: WatchdogHooks;
+	private stallDeferreds = new Map<string, { promise: Promise<string>; resolve: (v: string) => void }>();
+	private stallListeners = new Set<(run: RunRecord) => void>();
 
 	constructor(options?: { factory?: ChildSessionFactory; callbacks?: RunnerCallbacks; agentDir?: string }) {
 		this.factory = options?.factory ?? defaultChildSessionFactory;
 		this.callbacks = options?.callbacks ?? {};
 		this.agentDir = options?.agentDir;
+	}
+
+	/** M3: stop bound is read per stop from settings (even when the watchdog is disabled). */
+	private resolveStopTimeoutMs(): number {
+		try {
+			const v = loadWatchdogConfig(this.agentDir).stopTimeoutMs;
+			// S3: loader already clamps to STOP_TIMEOUT_MIN_MS..STOP_TIMEOUT_MAX_MS; same bounds defensively.
+			return Math.round(Math.min(STOP_TIMEOUT_MAX_MS, Math.max(STOP_TIMEOUT_MIN_MS, Number.isFinite(v) ? v : 10000)));
+		} catch {
+			return 10000;
+		}
+	}
+
+	getAgentDirPath(): string | undefined { return this.agentDir; }
+
+	attachWatchdog(hooks: WatchdogHooks): void { this.watchdogHooks = hooks; }
+	setWatchdogHooks(hooks: WatchdogHooks): void { this.watchdogHooks = hooks; }
+
+	private hooksStarted(): void { try { this.watchdogHooks?.ensureStarted(); this.callbacks.onRunStarted?.(); } catch {} }
+	private hooksEnded(): void { try { this.watchdogHooks?.maybeStop(); this.callbacks.onRunEnded?.(); } catch {} }
+
+	/** Ensure a stall deferred exists for a run (sync waits). */
+	armStallSignal(run: RunRecord): Promise<string> {
+		let d = this.stallDeferreds.get(run.id);
+		if (!d) {
+			let resolve!: (v: string) => void;
+			const promise = new Promise<string>((res) => { resolve = res; });
+			d = { promise, resolve };
+			this.stallDeferreds.set(run.id, d);
+		}
+		return d.promise;
+	}
+	getStallPromise(run: RunRecord): Promise<string> | undefined { return this.stallDeferreds.get(run.id)?.promise; }
+	addStallListener(fn: (run: RunRecord) => void): () => void { this.stallListeners.add(fn); return () => { this.stallListeners.delete(fn); }; }
+
+	triggerStall(run: RunRecord, report: string): void {
+		run.stalledReport = report;
+		run.async = true;
+		run.parentBlocked = false;
+		const d = this.stallDeferreds.get(run.id);
+		if (d) d.resolve(report);
+		this.notifyChange();
+		for (const fn of [...this.stallListeners]) { try { fn(run); } catch {} }
+	}
+
+	bumpProgress(run: RunRecord, now = Date.now()): void {
+		if (!run.progress) run.progress = makeRunProgress(now);
+		run.progress.lastProgressAt = now;
+		run.progress.progressSeq += 1;
+	}
+
+	applyProgress(run: RunRecord, ev: ProgressEvent, now = Date.now()): void {
+		if (!run.progress) run.progress = makeRunProgress(now);
+		const p = run.progress;
+		p.lastProgressAt = now;
+		p.progressSeq += 1;
+		const type = ev.type;
+		let phase: ProgressPhase | undefined;
+		const toolName = (ev.toolName ?? ev.name ?? "") as string;
+		switch (type) {
+			case "agent_start": case "turn_start": case "message_start":
+				phase = p.inFlight.size > 0 ? "tool" : "llm"; break;
+			case "message_update": {
+				phase = p.inFlight.size > 0 ? "tool" : "llm";
+				const txt = typeof ev.text === "string" ? ev.text : ev.assistantMessageEvent?.delta;
+				// text deltas are logged via onTextDelta in factory; here just track phase/excerpt
+				if (typeof txt === "string" && txt && ev.assistantMessageEvent?.type !== "thinking_delta") {
+					p.lastAssistantExcerpt = (p.lastAssistantExcerpt + txt).slice(-1000);
+				}
+				break;
+			}
+			case "message_end": {
+				phase = p.inFlight.size > 0 ? "tool" : "idle";
+				let txt = typeof ev.assistantText === "string" ? ev.assistantText : "";
+				if (!txt && ev.message) txt = extractAssistantText([ev.message]);
+				if (txt) p.lastAssistantExcerpt = txt.slice(-1000);
+				break;
+			}
+			case "agent_end": case "turn_end":
+				phase = p.inFlight.size > 0 ? "tool" : "idle"; break;
+			case "tool_execution_start": {
+				phase = "tool";
+				const id = ev.toolCallId ?? toolName ?? `tool-${p.progressSeq}`;
+				const argsFull = stringifyArgs(ev.args);
+				const entry: InFlightTool = { toolCallId: String(id), name: toolName || "tool", argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
+				p.inFlight.set(entry.toolCallId, entry);
+				run.toolCalls += 1;
+				run.lastActivity = entry.argsExcerpt ? `${entry.name} ${entry.argsExcerpt}` : entry.name;
+				appendLogBounded(run.logFile, `\n[tool] ${run.lastActivity}\n`);
+				break;
+			}
+			case "tool_execution_update": {
+				phase = "tool";
+				const id = String(ev.toolCallId ?? toolName ?? "");
+				let entry = p.inFlight.get(id);
+				if (!entry) {
+					const argsFull = stringifyArgs(ev.args);
+					entry = { toolCallId: id, name: toolName || "tool", argsFull, argsExcerpt: summarizeArgs60(argsFull), startedAt: now, lastUpdateAt: now, outputTail: "", parentToolCallId: ev.parentToolCallId };
+					p.inFlight.set(id, entry);
+				} else {
+					if (ev.args !== undefined) { entry.argsFull = stringifyArgs(ev.args); entry.argsExcerpt = summarizeArgs60(entry.argsFull); }
+					if (ev.parentToolCallId) entry.parentToolCallId = ev.parentToolCallId;
+				}
+				entry.lastUpdateAt = now;
+				if (ev.partialResult !== undefined) {
+					const text = extractPartialText(ev.partialResult);
+					entry.outputTail = text.slice(-2000);
+				}
+				break;
+			}
+			case "tool_execution_end": {
+				const id = String(ev.toolCallId ?? toolName ?? "");
+				const entry = p.inFlight.get(id);
+				p.inFlight.delete(id);
+				const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : entry ? now - entry.startedAt : 0;
+				p.history.push({ name: entry?.name ?? toolName ?? "tool", argsExcerpt: entry?.argsExcerpt ?? summarizeArgs60(entry?.argsFull ?? ""), durationMs, isError: ev.isError === true });
+				if (p.history.length > 8) p.history = p.history.slice(-8);
+				phase = p.inFlight.size > 0 ? "tool" : "idle";
+				break;
+			}
+			case "auto_retry_start": {
+				phase = "retry_backoff";
+				const delayMs = typeof ev.delayMs === "number" ? ev.delayMs : 0;
+				p.quietUntil = now + delayMs;
+				p.lastRetry = { attempt: ev.attempt ?? 0, maxAttempts: ev.maxAttempts ?? 0, delayMs, errorMessage: ev.errorMessage ?? "" };
+				break;
+			}
+			case "auto_retry_end":
+				phase = ev.success ? "llm" : "idle";
+				p.quietUntil = undefined;
+				break;
+			case "compaction_start":
+				phase = "compaction"; break;
+			case "compaction_end":
+				phase = "idle"; p.quietUntil = undefined; break;
+			default:
+				phase = p.inFlight.size > 0 ? "tool" : p.phase === "retry_backoff" || p.phase === "compaction" ? p.phase : "llm";
+				break;
+		}
+		if (phase) p.phase = phase;
+		if (phase !== "retry_backoff" && type !== "auto_retry_start") {
+			// stale quietUntil from a finished backoff/compaction is cleared above where relevant; keep retry quietUntil only
+			if (type === "message_update" || type === "tool_execution_start" || type === "tool_execution_update") p.quietUntil = undefined;
+		}
+		// Derived display: most recent in-flight tool
+		if (p.inFlight.size > 0) {
+			let latest: InFlightTool | undefined;
+			for (const t of p.inFlight.values()) if (!latest || t.lastUpdateAt >= latest.lastUpdateAt) latest = t;
+			if (latest) run.currentTool = latest.argsExcerpt ? `${latest.name} ${latest.argsExcerpt}` : latest.name;
+		} else if (type === "tool_execution_end") {
+			run.currentTool = undefined;
+		}
+		if (type !== "message_update") this.notifyChange();
 	}
 
 	listAgents(cwd: string): AgentDef[] {
@@ -265,7 +574,7 @@ export class SubagentManager {
 		this.callbacks.onStateChange?.();
 	}
 
-	private buildContactSupervisorTool(run: RunRecord): ToolDefinition {
+	private buildContactSupervisorTool(run: RunRecord, gen?: number): ToolDefinition {
 		return {
 			name: "contact_supervisor",
 			label: "Contact Supervisor",
@@ -275,6 +584,10 @@ export class SubagentManager {
 				message: Type.String({ minLength: 1, description: "Question or progress update for the coordinator." }),
 			}),
 			execute: async (_toolCallId, rawParams, signal) => {
+				// M1: a stale generation's session must not mutate the current run record.
+				if (gen !== undefined && (run.generation ?? 0) !== gen) {
+					return { content: [{ type: "text", text: "Stale session generation; ignored." }], details: { stale: true } };
+				}
 				const params = rawParams as { reason?: string; message?: string };
 				const reason = params.reason ?? "need_decision";
 				const question = (params.message ?? "").trim();
@@ -299,6 +612,7 @@ export class SubagentManager {
 					}
 					signal?.addEventListener("abort", onAbort, { once: true });
 
+					this.bumpProgress(run);
 					run.status = "waiting_reply";
 					run.pendingQuestion = {
 						reason,
@@ -307,6 +621,8 @@ export class SubagentManager {
 						resolve: (ans) => {
 							signal?.removeEventListener("abort", onAbort);
 							run.pendingQuestion = undefined;
+							run.stalledReport = undefined; // S2: the waiting-for-reply stall text is stale once answered
+							this.bumpProgress(run);
 							run.status = "running";
 							this.notifyChange();
 							resolve(ans);
@@ -318,10 +634,17 @@ export class SubagentManager {
 						},
 					};
 					this.notifyChange();
-					this.callbacks.onWake?.(
-						`<subagent-question id="${run.id}" agent="${run.agent}" label="${run.label}">\n${question}\n\nReply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })\n</subagent-question>`,
-						{ runId: run.id, agent: run.agent, reason },
-					);
+					if (run.parentBlocked) {
+						// S1: a sync parent is blocked in the tool call and cannot receive the
+						// question followUp — return early via the stall path with the question.
+						const report = `<subagent-stalled id="${run.id}" agent="${run.agent}">\nRun ${run.id} (${run.agent}) is waiting for a reply; the sync call returned early and the child keeps running.\nQuestion: ${question}\nReply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })\n</subagent-stalled>`;
+						try { this.triggerStall(run, report); } catch {}
+					} else {
+						this.callbacks.onWake?.(
+							`<subagent-question id="${run.id}" agent="${run.agent}" label="${run.label}">\n${question}\n\nReply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })\n</subagent-question>`,
+							{ runId: run.id, agent: run.agent, reason },
+						);
+					}
 				});
 
 				appendLogBounded(run.logFile, `[coordinator-reply] ${answer}\n`);
@@ -382,17 +705,26 @@ export class SubagentManager {
 			worktree,
 			groupId: input.groupId,
 			toolCalls: 0,
+			progress: makeRunProgress(),
+			generation: 0,
+			parentBlocked: !input.async,
 		};
 
 		this.runs.set(id, run);
 		appendLogBounded(logFile, `# subagent ${id} (${agent.name}) cwd=${effectiveCwd}\n# task: ${input.task}\n\n`);
 		this.notifyChange();
+		this.hooksStarted();
 
 		const execPromise = this.executeRun(run, agent, false, input.task, parentCtx, input.suppressWake ?? false);
 		run.donePromise = execPromise;
 
 		if (!input.async) {
-			await execPromise;
+			const stall = this.armStallSignal(run);
+			const raced = await Promise.race([
+				execPromise.then(() => "done" as const),
+				stall.then(() => "stall" as const),
+			]);
+			if (raced === "stall") { run.async = true; run.parentBlocked = false; }
 		}
 		return run;
 	}
@@ -409,6 +741,10 @@ export class SubagentManager {
 		if (run.status === "running" || run.status === "waiting_reply") {
 			throw new Error(`Run ${run.id} is still ${run.status}; use steer or reply instead of resume.`);
 		}
+		// Q-B/M1: refuse to resume a zombie whose old executeRun has not finished.
+		if (run.zombie && run.session) {
+			throw new Error(`Run ${run.id} is still unwinding a hung tool; launch a fresh run instead`);
+		}
 		if (!run.sessionFile || !fs.existsSync(run.sessionFile)) {
 			throw new Error(`Run ${run.id} has no persisted session file to resume.`);
 		}
@@ -417,6 +753,15 @@ export class SubagentManager {
 		const agent = resolveAgent(run.agent, agents);
 		if (!agent) throw new Error(`Agent "${run.agent}" is no longer available.`);
 
+		run.generation = (run.generation ?? 0) + 1;
+		run.zombie = false;
+		run.stalledReport = undefined;
+		run.parentBlocked = !isAsync;
+		if (!run.progress) run.progress = makeRunProgress();
+		run.progress.inFlight.clear();
+		run.progress.quietUntil = undefined;
+		run.progress.phase = "idle";
+		this.bumpProgress(run);
 		run.status = "running";
 		run.endedAt = undefined;
 		run.error = undefined;
@@ -424,11 +769,19 @@ export class SubagentManager {
 		appendLogBounded(run.logFile, `\n\n# resume: ${message}\n\n`);
 		this.notifyChange();
 
+		// fresh stall deferred for this generation
+		this.stallDeferreds.delete(run.id);
+		this.hooksStarted();
 		const execPromise = this.executeRun(run, agent, true, message, parentCtx, false);
 		run.donePromise = execPromise;
 
 		if (!isAsync) {
-			await execPromise;
+			const stall = this.armStallSignal(run);
+			const raced = await Promise.race([
+				execPromise.then(() => "done" as const),
+				stall.then(() => "stall" as const),
+			]);
+			if (raced === "stall") { run.async = true; run.parentBlocked = false; }
 		}
 		return run;
 	}
@@ -441,6 +794,10 @@ export class SubagentManager {
 		parentCtx: ExtensionContext | undefined,
 		suppressWake: boolean,
 	): Promise<RunRecord> {
+		// M1 generation guard: captures this generation; a stale (previous) executeRun
+		// finishing late must not mutate the current generation's record/session.
+		const gen = run.generation ?? 0;
+		const isCurrent = () => (run.generation ?? 0) === gen;
 		let handle: RunSessionHandle | undefined;
 		try {
 			const created = await this.factory({
@@ -450,9 +807,10 @@ export class SubagentManager {
 				sessionFile: run.sessionFile!,
 				resume: isResume,
 				parentCtx,
-				contactSupervisorTool: this.buildContactSupervisorTool(run),
-				onTextDelta: (delta) => appendLogBounded(run.logFile, delta),
+				contactSupervisorTool: this.buildContactSupervisorTool(run, gen),
+				onTextDelta: (delta) => { if (isCurrent()) appendLogBounded(run.logFile, delta); },
 				onToolEvent: (ev) => {
+					if (!isCurrent()) return;
 					if (ev.type === "start") {
 						run.toolCalls += 1;
 						run.currentTool = ev.detail ? `${ev.toolName} ${ev.detail}` : ev.toolName;
@@ -461,48 +819,74 @@ export class SubagentManager {
 					} else {
 						run.currentTool = undefined;
 					}
+					this.bumpProgress(run);
 					this.notifyChange();
+				},
+				onProgress: (ev) => {
+					if (!isCurrent()) return;
+					// Legacy simple events from custom factories that only call onToolEvent-style shapes
+					if ((ev.type === "start" || ev.type === "end") && !ev.toolCallId) {
+						if (ev.type === "start") {
+							run.toolCalls += 1;
+							run.currentTool = ev.toolName;
+							run.lastActivity = ev.toolName;
+							appendLogBounded(run.logFile, `\n[tool] ${ev.toolName}\n`);
+							this.bumpProgress(run);
+						} else {
+							run.currentTool = undefined;
+							this.bumpProgress(run);
+						}
+						this.notifyChange();
+						return;
+					}
+					this.applyProgress(run, ev);
 				},
 			});
 			handle = created.handle;
-			run.session = handle;
+			if (isCurrent()) run.session = handle;
 
 			await handle.prompt(promptText);
 
-			if (run.status !== "stopped") {
+			if (isCurrent() && run.status !== "stopped" && !run.zombie) {
 				run.output = created.getFinalText().trim();
 				run.status = "completed";
 			}
 		} catch (err) {
-			if (run.status !== "stopped") {
+			if (isCurrent() && run.status !== "stopped" && !run.zombie) {
 				run.status = "failed";
 				run.error = err instanceof Error ? err.message : String(err);
 				appendLogBounded(run.logFile, `\n[error] ${run.error}\n`);
 			}
 		} finally {
-			run.endedAt = Date.now();
-			run.session = undefined;
-			run.currentTool = undefined;
-			if (run.pendingQuestion) {
-				run.pendingQuestion.reject(new Error(`Run ${run.id} ended (${run.status}).`));
-				run.pendingQuestion = undefined;
-			}
+			// The old handle is always disposed; every record mutation is a no-op
+			// for a stale generation (M1).
 			try {
 				handle?.dispose();
 			} catch {
 				// ignore dispose errors
 			}
-			if (run.worktree) {
-				run.worktreeSummary = summarizeWorktree(run.worktree);
-			}
-			this.notifyChange();
+			if (isCurrent()) {
+				run.endedAt = Date.now();
+				run.session = undefined;
+				run.currentTool = undefined;
+				run.stalledReport = undefined; // M4(c): never embed a stale stall block later
+				if (run.pendingQuestion) {
+					run.pendingQuestion.reject(new Error(`Run ${run.id} ended (${run.status}).`));
+					run.pendingQuestion = undefined;
+				}
+				if (run.worktree) {
+					run.worktreeSummary = summarizeWorktree(run.worktree);
+				}
+				this.notifyChange();
+				this.hooksEnded();
 
-			if (run.async && !suppressWake) {
-				this.callbacks.onWake?.(this.formatWakeMessage(run), {
-					runId: run.id,
-					agent: run.agent,
-					status: run.status,
-				});
+				if (run.async && !suppressWake && !run.zombie) {
+					this.callbacks.onWake?.(this.formatWakeMessage(run), {
+						runId: run.id,
+						agent: run.agent,
+						status: run.status,
+					});
+				}
 			}
 		}
 		return run;
@@ -513,10 +897,11 @@ export class SubagentManager {
 		isAsync: boolean,
 		parentCtx: ExtensionContext | undefined,
 		baseCwd: string,
-	): Promise<{ groupId: string; runs: RunRecord[] }> {
+	): Promise<{ groupId: string; runs: RunRecord[]; queued: number }> {
 		const groupId = `grp-${shortId()}`;
 		const maxConc = Math.max(1, Number(process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY ?? String(DEFAULT_CONCURRENCY)));
 		const runs: RunRecord[] = new Array(tasks.length);
+		let detached = false;
 
 		const runAll = async () => {
 			let nextIdx = 0;
@@ -530,6 +915,7 @@ export class SubagentManager {
 						baseCwd,
 					);
 					runs[idx] = r;
+					if (!isAsync && !detached) { r.parentBlocked = true; this.armStallSignal(r); }
 					await r.donePromise;
 				}
 			});
@@ -577,11 +963,35 @@ export class SubagentManager {
 				);
 			};
 			void finishBatch();
-			return { groupId, runs: runs.filter(Boolean) };
+			return { groupId, runs: runs.filter(Boolean), queued: tasks.length - runs.filter(Boolean).length };
 		}
 
-		await runAll();
-		return { groupId, runs };
+		const runAllPromise = runAll();
+		let removeListener: (() => void) | undefined;
+		const stallPromise = new Promise<RunRecord>((resolve) => {
+			removeListener = this.addStallListener((run) => {
+				if (run.groupId === groupId) resolve(run);
+			});
+		});
+		// Also resolve if a run already stalled before listener registration (defensive)
+		const raced = await Promise.race([
+			runAllPromise.then(() => null as RunRecord | null),
+			stallPromise,
+		]);
+		removeListener?.();
+		if (raced) {
+			detached = true;
+			for (const r of runs) { if (r) { r.async = true; r.parentBlocked = false; } }
+			void runAllPromise.then(() => {
+				const summary = this.formatResults(runs.filter(Boolean));
+				this.callbacks.onWake?.(
+					`<subagent-batch-complete groupId="${groupId}" count="${runs.length}">\n${summary}\n</subagent-batch-complete>`,
+					{ groupId, count: runs.length },
+				);
+			}).catch(() => {});
+			return { groupId, runs: runs.filter(Boolean), queued: tasks.length - runs.filter(Boolean).length };
+		}
+		return { groupId, runs, queued: 0 };
 	}
 
 	async steerRun(idOrPrefix: string, message: string): Promise<string> {
@@ -627,12 +1037,39 @@ export class SubagentManager {
 			run.pendingQuestion.reject(new Error("Stopped by coordinator."));
 			run.pendingQuestion = undefined;
 		}
+		const stopTimeoutMs = this.resolveStopTimeoutMs(); // M3: read per stop, even when watchdog disabled
+		let timedOut = false;
 		try {
-			await run.session?.abort();
+			const abortPromise = (async () => { await run.session?.abort(); })();
+			abortPromise.catch(() => {});
+			let timer: NodeJS.Timeout | undefined;
+			const timeoutPromise = new Promise<"timeout">((resolve) => {
+				timer = setTimeout(() => resolve("timeout"), stopTimeoutMs);
+				timer.unref?.();
+			});
+			const winner = await Promise.race([abortPromise.then(() => "aborted" as const), timeoutPromise]);
+			if (timer) clearTimeout(timer);
+			if (winner === "timeout") timedOut = true;
 		} catch {
 			// ignore abort errors
 		}
 		this.notifyChange();
+		if (timedOut) {
+			run.zombie = true;
+			const secs = stopTimeoutMs >= 1000 ? `${Math.round(stopTimeoutMs / 1000)}s` : `${stopTimeoutMs}ms`;
+			// MF1: a sync parent waiting on this run (single/resume deferred or sync-parallel
+			// listener) would otherwise wait forever on an executeRun that never settles.
+			try {
+				this.triggerStall(
+					run,
+					`<subagent-stalled id="${run.id}" agent="${run.agent}">\nRun ${run.id} (${run.agent}) stopped; tool did not acknowledge abort after ${secs} (zombie). The sync call returned; do not resume this run, launch a fresh one if needed.\n</subagent-stalled>`,
+				);
+			} catch {
+				// never let stall delivery break stop
+			}
+			this.notifyChange();
+			return `abort requested; tool did not acknowledge after ${secs}; run marked stopped (zombie)`;
+		}
 		return `Stopped ${run.id} (${run.agent}).`;
 	}
 
@@ -666,6 +1103,18 @@ export class SubagentManager {
 			lines.push(`Reply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })`);
 		}
 		if (run.error) lines.push(`Error: ${run.error}`);
+		if (run.zombie) lines.push(`zombie: abort requested but tool did not acknowledge; run marked stopped`);
+		// M4(c): only show a (fresh) stall block while still running; it is also cleared in executeRun's finally.
+		if (run.stalledReport && run.status === "running") lines.push(run.stalledReport);
+		if (run.status === "running" && run.progress) {
+			const now = Date.now();
+			const p = run.progress;
+			lines.push(`phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
+			for (const t of p.inFlight.values()) {
+				lines.push(`in-flight: ${t.name} ${t.argsFull.slice(0, 200)} (elapsed ${formatDurationMs(now - t.startedAt)}, idle ${formatDurationMs(now - t.lastUpdateAt)})`);
+				if (t.outputTail) lines.push(`tail: ${t.outputTail.slice(-300).replace(/\s+/g, " ")}`);
+			}
+		}
 		if (run.output) lines.push(truncateInline(run.output, run.logFile, run.id, maxOutput));
 		if (run.worktreeSummary) lines.push(`Worktree:\n${run.worktreeSummary}`);
 		return lines.join("\n");

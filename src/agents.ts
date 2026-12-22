@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { BUILTIN_AGENTS } from "./builtins.ts";
-import type { AgentDef, AgentOverride, AgentSource, ThinkingLevel } from "./types.ts";
+import type { AgentDef, AgentOverride, AgentSource, ThinkingLevel, WatchdogConfig } from "./types.ts";
 
 const VALID_THINKING = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -123,6 +123,43 @@ export function loadSettingsOverrides(agentDir = getAgentDir()): Record<string, 
 	} catch {
 		return {};
 	}
+}
+
+/** Bounded-stop wait range (ms) for `subagents.watchdog.stopTimeoutMs`. */
+export const STOP_TIMEOUT_MIN_MS = 1000;
+export const STOP_TIMEOUT_MAX_MS = 60000;
+
+function clampNum(value: unknown, fallback: number, min: number, max: number): number {
+	const n = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+	return Math.min(max, Math.max(min, n));
+}
+
+/** Read + validate `subagents.watchdog` from global settings.json. No model => disabled. */
+export function loadWatchdogConfig(agentDir = getAgentDir()): WatchdogConfig {
+	let rawWatchdog: Record<string, unknown> = {};
+	try {
+		const raw = JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")) as { subagents?: { watchdog?: unknown } };
+		if (raw?.subagents?.watchdog && typeof raw.subagents.watchdog === "object" && !Array.isArray(raw.subagents.watchdog)) {
+			rawWatchdog = raw.subagents.watchdog as Record<string, unknown>;
+		}
+	} catch {
+		// No settings => watchdog disabled
+	}
+	const modelRaw = typeof rawWatchdog.model === "string" && rawWatchdog.model.trim() ? rawWatchdog.model.trim() : undefined;
+	const thinking = normalizeThinking(typeof rawWatchdog.thinking === "string" ? rawWatchdog.thinking : undefined) ?? parseModelSpec(modelRaw).thinking;
+	const enabled = modelRaw !== undefined && rawWatchdog.enabled !== false;
+	return {
+		enabled,
+		model: modelRaw,
+		thinking,
+		toolIdleMs: Math.round(clampNum(rawWatchdog.toolIdleMs, 300000, 60000, 7_200_000)),
+		llmIdleMs: Math.round(clampNum(rawWatchdog.llmIdleMs, 600000, 60000, 7_200_000)),
+		checkTimeoutMs: Math.round(clampNum(rawWatchdog.checkTimeoutMs, 60000, 5000, 180000)),
+		maxReportsPerEpisode: Math.round(clampNum(rawWatchdog.maxReportsPerEpisode, 3, 1, 10)),
+		syncStallAction: rawWatchdog.syncStallAction === "notify" ? "notify" : "return",
+		stopTimeoutMs: Math.round(clampNum(rawWatchdog.stopTimeoutMs, 10000, STOP_TIMEOUT_MIN_MS, STOP_TIMEOUT_MAX_MS)),
+		sweepIntervalMs: Math.round(clampNum(rawWatchdog.sweepIntervalMs, 20000, 5000, 120000)),
+	};
 }
 
 export function saveAgentOverride(
