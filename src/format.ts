@@ -28,6 +28,23 @@ export function formatProgressSummary(run: RunRecord, now = Date.now()): string 
 	return parts.join(" ");
 }
 
+/**
+ * What the coordinator can do about a stall. Killing a hung bash command makes its tool call return, so the run
+ * continues in the same turn with the steer message; any other stall needs stop + resume.
+ */
+function stallNextSteps(run: RunRecord): string[] {
+	const verify = `Verify with subagent_manage({ action: "status", id: "${run.id}" }) / logs`;
+	const bashInFlight = [...(run.progress?.inFlight.values() ?? [])].some((t) => t.name === "bash");
+	if (!bashInFlight) return [`${verify}; stop is bounded, then resume if needed.`];
+	return [
+		`${verify} first.`,
+		"If only a bash command above is hung, interrupt just that command; the run then continues in the same turn:",
+		`1. Steer first: subagent_manage({ action: "steer", id: "${run.id}", message: "..." }). Say that you are killing the command, what to do instead, and not to rerun it. The message is delivered when the current tool calls return.`,
+		"2. Then kill only the hung process, by PID. Find it by the args and elapsed time above; other subagents may be running similar commands.",
+		"If you can't identify the process, killing it doesn't help, or the subagent is on the wrong track: stop (bounded), then resume with new instructions.",
+	];
+}
+
 export function formatStallReport(run: RunRecord, evidence?: string, suggestedNext?: string, now = Date.now()): string {
 	const p = run.progress;
 	const lines = [`<subagent-stalled id="${run.id}" agent="${run.agent}">`];
@@ -41,7 +58,7 @@ export function formatStallReport(run: RunRecord, evidence?: string, suggestedNe
 	}
 	if (evidence) lines.push(`evidence: ${evidence}`);
 	if (suggestedNext) lines.push(`suggested: ${suggestedNext}`);
-	lines.push(`Verify with subagent_manage({ action: "status", id: "${run.id}" }) / logs; stop is bounded, then resume if needed.`);
+	lines.push(...stallNextSteps(run));
 	lines.push(`</subagent-stalled>`);
 	return lines.join("\n");
 }

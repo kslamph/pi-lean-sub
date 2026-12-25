@@ -438,7 +438,7 @@ export class Watchdog {
 			ws.unknownCount += 1;
 			ws.nextCheckAt = now + Math.floor(config.toolIdleMs / 2);
 			if (ws.unknownCount >= 2) {
-				this.report(snap, `watchdog unknown (raw): ${verdict.evidence ?? ""}`, "verify with status/logs; stop (bounded) and resume if stuck", config, now, reports);
+				this.report(snap, `watchdog unknown (raw): ${verdict.evidence ?? ""}`, "the watchdog could not tell whether this is a hang; check status/logs before acting", config, now, reports);
 			}
 			return;
 		}

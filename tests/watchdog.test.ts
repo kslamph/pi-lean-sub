@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import { loadWatchdogConfig } from "../src/agents.ts";
 import { registerLeanSubagents } from "../src/index.ts";
 import type { ChildSessionFactory } from "../src/child-session.ts";
-import { formatCompactResult } from "../src/format.ts";
+import { formatCompactResult, formatStallReport } from "../src/format.ts";
 import { applyProgress } from "../src/progress.ts";
 import { formatWatchdogState, Watchdog } from "../src/watchdog.ts";
 import { makeTempDir, tick, cfg, makeFactory, makeSetup, hangJson } from "./helpers.ts";
@@ -293,6 +293,7 @@ describe("watchdog sweep", () => {
 		assert.equal(calls, 2);
 		assert.equal(s.wakes.length, 1);
 		assert.match(s.wakes[0]!, /cannot tell/);
+		assert.match(s.wakes[0]!, /suggested: the watchdog could not tell/);
 		assert.equal(s.notifies.length, 0);
 		s.release.get("hang-task")?.();
 		await run.donePromise;
@@ -473,6 +474,8 @@ describe("defaultComplete (fake registry)", () => {
 	});
 });
 
+const stub = (id: string) => ({ id, agent: "worker", label: id, task: "", cwd: "", status: "running", startedAt: 0, logFile: "", toolCalls: 0, progress: { phase: "llm", lastProgressAt: 0, progressSeq: 1, inFlight: new Map(), history: [], lastAssistantExcerpt: "" } }) as never as import("../src/types.ts").RunRecord;
+
 describe("stall report freshness", () => {
 	it("a detached false alarm disappears from status once the child progresses", async () => {
 		const s = makeSetup({ completeFn: async () => hangJson() });
@@ -493,7 +496,6 @@ describe("stall report freshness", () => {
 		fs.rmSync(s.cwd, { recursive: true, force: true });
 	});
 
-	const stub = (id: string) => ({ id, agent: "worker", label: id, task: "", cwd: "", status: "running", startedAt: 0, logFile: "", toolCalls: 0, progress: { phase: "llm", lastProgressAt: 0, progressSeq: 1, inFlight: new Map(), history: [], lastAssistantExcerpt: "" } }) as never as import("../src/types.ts").RunRecord;
 	const NOW = 1_000_000;
 
 	it("a report whose run moved on during a later check is dropped", async () => {
@@ -539,6 +541,27 @@ describe("stall report freshness", () => {
 		assert.equal(wakes.length, 1);
 		assert.match(wakes[0]!, /count="2"/);
 		wd2.stop();
+	});
+});
+
+describe("stall report next steps", () => {
+	const report = (...tools: string[]) => {
+		const run = stub("r-1");
+		tools.forEach((toolName, i) => applyProgress(run, { type: "tool_execution_start", toolCallId: `tc${i}`, toolName, args: { command: "go test ./..." } }));
+		return formatStallReport(run);
+	};
+
+	it("bash in flight: steer, then kill by PID, with stop + resume as the fallback", () => {
+		for (const text of [report("bash"), report("web_search", "bash")]) {
+			assert.match(text, /action: "steer", id: "r-1"[\s\S]*kill only the hung process, by PID[\s\S]*stop \(bounded\), then resume/);
+		}
+	});
+
+	it("no bash in flight: stop + resume only", () => {
+		for (const text of [report(), report("web_search")]) {
+			assert.match(text, /stop is bounded, then resume if needed/);
+			assert.doesNotMatch(text, /steer|PID/);
+		}
 	});
 });
 
