@@ -11,6 +11,9 @@ export interface AgentDef {
 	tools?: string[];
 	inheritProjectContext: boolean;
 	inheritSkills: boolean;
+	/** Explicitly load extensions in the child session. When unset, extensions
+	 *  load only when `tools` names a non-builtin (extension) tool. */
+	extensions?: boolean;
 	disabled: boolean;
 	source: AgentSource;
 	filePath?: string;
@@ -169,4 +172,9 @@ export interface SingleTaskInput {
 	cwd?: string;
 	worktree?: boolean;
 	label?: string;
+	/** Files/directories this task will write. In a parallel launch, declared
+	 *  outputs must be disjoint across tasks (checked before anything
+	 *  launches); tasks that declare them are exempt from the shared-cwd
+	 *  collision warning. */
+	outputs?: string[];
 }

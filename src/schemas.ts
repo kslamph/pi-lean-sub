@@ -8,6 +8,12 @@ const ParallelTaskSchema = Type.Object(
 		cwd: Type.Optional(Type.String()),
 		worktree: Type.Optional(Type.Boolean()),
 		label: Type.Optional(Type.String()),
+		outputs: Type.Optional(
+			Type.Array(Type.String(), {
+				description:
+					"Write targets (disjoint).",
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );

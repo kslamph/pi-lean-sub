@@ -9,7 +9,7 @@ import { registerLeanSubagents } from "../src/index.ts";
 import type { ChildSessionFactory } from "../src/child-session.ts";
 import { formatResults } from "../src/format.ts";
 import { readLogTail } from "../src/run-log.ts";
-import { SubagentManager } from "../src/runner.ts";
+import { findOutputOverlap, SubagentManager } from "../src/runner.ts";
 import {
 	SUBAGENT_DESCRIPTION,
 	SUBAGENT_MANAGE_DESCRIPTION,
@@ -120,6 +120,42 @@ describe("agents discovery and overrides", () => {
 		assert.deepEqual(md?.tools, ["read", "bash"]);
 
 		fs.rmSync(tmp, { recursive: true, force: true });
+	});
+});
+
+describe("agent extensions flag and declared outputs", () => {
+	it("parses an explicit extensions frontmatter flag, unset when absent", () => {
+		const on = parseAgentMarkdown("---\nname: x\nextensions: true\n---\nHi", "project", "/tmp/x.md");
+		assert.equal(on?.extensions, true);
+		const off = parseAgentMarkdown("---\nname: x\nextensions: false\n---\nHi", "project", "/tmp/x.md");
+		assert.equal(off?.extensions, false);
+		const unset = parseAgentMarkdown("---\nname: x\n---\nHi", "project", "/tmp/x.md");
+		assert.equal(unset?.extensions, undefined);
+	});
+
+	it("detects overlapping declared outputs and accepts disjoint ones", () => {
+		const base = makeTempDir("pi-lean-sub-outputs-");
+		const task = (outputs?: string[], extra: Partial<{ cwd: string; worktree: boolean }> = {}) => ({
+			agent: "worker",
+			task: "t",
+			...extra,
+			...(outputs ? { outputs } : {}),
+		});
+		assert.equal(findOutputOverlap([task(["a.md"]), task(["b.md"])], base), undefined);
+		assert.equal(findOutputOverlap([task(["a.md"]), task()], base), undefined, "undeclared tasks never collide");
+		assert.match(findOutputOverlap([task(["a.md"]), task(["./a.md"])], base) ?? "", /declare overlapping outputs/);
+		assert.match(findOutputOverlap([task(["out"]), task(["out/x.md"])], base) ?? "", /declare overlapping outputs/, "directory prefix overlaps");
+		assert.equal(
+			findOutputOverlap([task(["a.md"]), task(["a.md"], { worktree: true })], base),
+			undefined,
+			"worktree tasks write in their own checkout",
+		);
+		assert.equal(
+			findOutputOverlap([task(["a.md"]), task(["a.md"], { cwd: "sub" })], base),
+			undefined,
+			"outputs resolve against each task cwd",
+		);
+		fs.rmSync(base, { recursive: true, force: true });
 	});
 });
 

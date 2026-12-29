@@ -178,17 +178,19 @@ export function registerLeanSubagents(
 				if (params.tasks && params.tasks.length > 0) {
 					const { groupId, runs, queued, cancelled } = await manager.launchParallel(params.tasks, isAsync, baseCwd, signal);
 					if (isAsync) {
-						const sharedCwd = new Map<string, number>();
+						const byCwd = new Map<string, typeof params.tasks>();
 						for (const t of params.tasks) {
 							if (t.worktree) continue;
 							const key = t.cwd ?? baseCwd;
-							sharedCwd.set(key, (sharedCwd.get(key) ?? 0) + 1);
+							byCwd.set(key, [...(byCwd.get(key) ?? []), t]);
 						}
-						const collide = [...sharedCwd.values()].some((n) => n > 1);
+						// Declared disjoint outputs are already overlap-checked at launch;
+						// warn only when a shared cwd has a task that did not declare any.
+						const collide = [...byCwd.values()].some((g) => g.length > 1 && g.some((t) => !(t.outputs?.length)));
 						const lines = [
 							`Started ${params.tasks.length} parallel subagents (group ${groupId}; status/stop accept it). You will be woken when all finish.`,
 							...(collide
-								? ["WARNING: 2+ tasks share a cwd without worktree:true; parallel writers will collide. If they write files, stop and re-dispatch with worktree:true."]
+								? ["WARNING: 2+ tasks share a cwd without worktree:true and without declared outputs; parallel writers may collide. Declare each task's disjoint outputs or re-dispatch with worktree:true."]
 								: []),
 							...runs.map(formatRunLine),
 						];

@@ -80,7 +80,7 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 	// Read everything from the parent before the first await: its ctx is unusable once pi reloads.
 	const providers = parentProviders(parentCtx);
 	let resolvedModel = parentCtx?.model;
-	const loadExtensions = needsExtensionTools(agent.tools);
+	const loadExtensions = agent.extensions ?? needsExtensionTools(agent.tools);
 
 	const services = await createAgentSessionServices({
 		cwd,

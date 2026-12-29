@@ -30,6 +30,36 @@ function shortId(): string {
 	return crypto.randomBytes(4).toString("hex");
 }
 
+/** True when two declared output paths are the same path or one is inside the other. */
+function outputsOverlap(a: string, b: string): boolean {
+	return a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep);
+}
+
+/**
+ * Finds the first pair of parallel tasks whose declared `outputs` overlap.
+ * Returns a launch-blocking message, or undefined when every declared pair
+ * is disjoint. Tasks sharing a resolved cwd are compared; worktree tasks
+ * write in their own checkout, so they never collide with the others.
+ */
+export function findOutputOverlap(tasks: readonly SingleTaskInput[], baseCwd: string): string | undefined {
+	const declared: { index: number; resolved: string }[] = [];
+	tasks.forEach((t, index) => {
+		if (t.worktree) return;
+		const cwd = path.resolve(baseCwd, t.cwd ?? ".");
+		for (const out of t.outputs ?? []) declared.push({ index, resolved: path.resolve(cwd, out) });
+	});
+	for (let i = 0; i < declared.length; i++) {
+		for (let j = i + 1; j < declared.length; j++) {
+			const a = declared[i]!, b = declared[j]!;
+			if (a.index === b.index) continue;
+			if (outputsOverlap(a.resolved, b.resolved)) {
+				return `Parallel tasks ${a.index} and ${b.index} declare overlapping outputs (${a.resolved} / ${b.resolved}). Nothing was launched: give each writer disjoint outputs, or use worktree:true.`;
+			}
+		}
+	}
+	return undefined;
+}
+
 function newRun(id: string, task: SingleTaskInput, baseCwd: string, fields: Partial<RunRecord> & { agent: string }): RunRecord {
 	return {
 		id,
@@ -475,6 +505,8 @@ export class SubagentManager {
 		this.assertDepthAllowed();
 		const agents = this.listAgents(baseCwd);
 		for (const t of tasks) this.requireAgent(t.agent, agents);
+		const overlap = findOutputOverlap(tasks, baseCwd);
+		if (overlap) throw new Error(overlap);
 
 		const groupId = `grp-${shortId()}`;
 		const maxConc = Math.max(1, Number(process.env.PI_LEAN_SUBAGENTS_MAX_CONCURRENCY ?? String(DEFAULT_CONCURRENCY)));

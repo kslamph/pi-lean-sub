@@ -102,6 +102,8 @@ Subagents keep running across `/reload`. Running tasks, queued parallel tasks, p
 
 `worker`, `reviewer`, `oracle`, `researcher` — concise prompts (~400–650 chars each). Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.
 
+Custom agent definitions may set `extensions: true` in frontmatter to load extensions inside the child session regardless of its `tools` list. When unset, extensions load only when `tools` names a non-builtin (extension) tool — so agents restricted to builtins such as `read`/`bash` otherwise run without extension tools and hooks (for example a permission gate). Parallel tasks may declare `outputs` (the files/directories each task will write): overlapping declarations are rejected before anything launches, and a fully declared, disjoint parallel launch in a shared cwd no longer triggers the collision warning.
+
 ## Commands & Shortcuts (0 prompt tokens)
 
 - **`Alt+S`** or **`/subagents`** — opens the interactive subagent progress tree & live-tailing execution detail overlay (`↑`/`↓` navigate, `Space` fold/expand parallel group, `Enter` inspect live tool/log stream, `x` stop, `m` model config, `Esc`/`q` close). Supports tab-autocompleted subcommands: `/subagents models`, `/subagents list`, `/subagents stop <id>` (autocompletes active run IDs), and `/subagents stop-all`.

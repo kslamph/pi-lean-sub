@@ -84,6 +84,7 @@ export function parseAgentMarkdown(content: string, source: AgentSource, filePat
 		tools: parseList(fields.tools),
 		inheritProjectContext: parseBool(fields.inheritProjectContext, true),
 		inheritSkills: parseBool(fields.inheritSkills, false),
+		extensions: fields.extensions === undefined ? undefined : parseBool(fields.extensions, false),
 		disabled: parseBool(fields.disabled, false),
 		source,
 		filePath,
