@@ -394,9 +394,12 @@ export class Watchdog {
 	/** Runs that have been silent past the threshold of their phase and are due for a check. */
 	private findQuietRuns(config: WatchdogConfig, now: number): CandidateSnap[] {
 		const quiet: CandidateSnap[] = [];
-		for (const run of this.manager.listRuns()) {
+		const runs = this.manager.listRuns();
+		// Consultations and automatic reviews have their own deadline, so neither they nor the runs waiting for them need a check.
+		const helping = new Set(runs.filter((r) => r.helperFor && isActive(r)).flatMap((r) => [r.id, r.helperFor]));
+		for (const run of runs) {
 			const p = run.progress;
-			if (run.status !== "running" || !p) continue;
+			if (run.status !== "running" || !p || helping.has(run.id)) continue;
 			// Progress starts a new episode, with fresh report limits.
 			if (run.watchdog?.episode !== p.progressSeq) run.watchdog = { episode: p.progressSeq, reports: 0, nextCheckAt: 0, unknownCount: 0 };
 			if (now < run.watchdog.nextCheckAt) continue;

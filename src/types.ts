@@ -12,6 +12,8 @@ export interface AgentDef {
 	inheritProjectContext: boolean;
 	inheritSkills: boolean;
 	disabled: boolean;
+	/** Default for the `review` parameter. */
+	review?: boolean;
 	source: AgentSource;
 	filePath?: string;
 	systemPrompt: string;
@@ -21,6 +23,7 @@ export interface AgentOverride {
 	model?: string;
 	thinking?: string;
 	disabled?: boolean;
+	review?: boolean;
 }
 
 export type RunStatus = "running" | "waiting_reply" | "completed" | "failed" | "stopped";
@@ -160,6 +163,16 @@ export interface RunRecord {
 	zombie?: boolean;
 	watchdog?: WatchdogRunState;
 	stalledReport?: string;
+	/** Set on a consultation or automatic review: id of the run it serves. */
+	helperFor?: string;
+	/** `consult` calls made by this run, resumes included. */
+	consults?: number;
+	/** Have `reviewer` check the changes before the run counts as finished. */
+	review?: boolean;
+	/** The child is idle while its change is being reviewed. */
+	reviewing?: boolean;
+	/** Outcome of the automatic review; the first line is a summary. */
+	reviewResult?: string;
 }
 
 export interface SingleTaskInput {
@@ -168,5 +181,6 @@ export interface SingleTaskInput {
 	model?: string;
 	cwd?: string;
 	worktree?: boolean;
+	review?: boolean;
 	label?: string;
 }

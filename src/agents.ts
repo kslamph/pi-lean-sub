@@ -85,6 +85,7 @@ export function parseAgentMarkdown(content: string, source: AgentSource, filePat
 		inheritProjectContext: parseBool(fields.inheritProjectContext, true),
 		inheritSkills: parseBool(fields.inheritSkills, false),
 		disabled: parseBool(fields.disabled, false),
+		review: parseBool(fields.review, false),
 		source,
 		filePath,
 		systemPrompt: body,
@@ -217,6 +218,7 @@ export function saveAgentOverride(
 		if (merged.model === undefined) delete merged.model;
 		if (merged.thinking === undefined) delete merged.thinking;
 		if (merged.disabled === undefined) delete merged.disabled;
+		if (merged.review === undefined) delete merged.review;
 		if (Object.keys(merged).length === 0) delete overrides[agentName];
 		else overrides[agentName] = merged;
 	}
@@ -285,6 +287,7 @@ export function discoverAgents(options: { cwd: string; agentDir?: string; includ
 		const thinking = normalizeThinking(ov.thinking);
 		if (thinking) existing.thinking = thinking;
 		if (typeof ov.disabled === "boolean") existing.disabled = ov.disabled;
+		if (typeof ov.review === "boolean") existing.review = ov.review;
 	}
 
 	const all = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));

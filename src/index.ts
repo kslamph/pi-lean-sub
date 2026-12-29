@@ -167,7 +167,7 @@ export function registerLeanSubagents(
 					if (!params.task?.trim()) {
 						return { isError: true, content: [{ type: "text", text: "resume requires a non-empty task message." }], details: {} };
 					}
-					const run = await manager.resumeRun(params.resume, params.task, isAsync, baseCwd, signal);
+					const run = await manager.resumeRun(params.resume, params.task, isAsync, baseCwd, signal, params.review);
 					const earlyNote = isAsync ? "" : syncEarlyReturnNote(run);
 					const text = isAsync
 						? `Resumed ${run.id} (${run.agent}) in background. You will be woken on completion.`
@@ -214,6 +214,7 @@ export function registerLeanSubagents(
 						model: params.model,
 						cwd: params.cwd,
 						worktree: params.worktree,
+						review: params.review,
 						label: params.label,
 						async: isAsync,
 					},
@@ -349,7 +350,7 @@ export function registerLeanSubagents(
 				}));
 			}
 			const subcommands = [
-				{ value: "models", label: "models", description: "Configure per-agent model, thinking, and enabled state" },
+				{ value: "models", label: "models", description: "Configure per-agent model, thinking, automatic review, and enabled state" },
 				{ value: "watchdog", label: "watchdog", description: "Configure hang watchdog model and idle thresholds" },
 				{ value: "list", label: "list", description: "Print available agents and recent runs" },
 				{ value: "stop ", label: "stop <id>", description: "Stop one active subagent by ID" },
@@ -398,7 +399,7 @@ export function registerLeanSubagents(
 	});
 
 	pi.registerCommand("subagents-models", {
-		description: "Configure per-agent model, thinking level, and enabled state in settings.json",
+		description: "Configure per-agent model, thinking level, automatic review, and enabled state in settings.json",
 		async handler(_args, ctx) {
 			lastCtx = ctx; captureRegistry(ctx);
 			await openModelConfigTui(ctx, options?.agentDir);

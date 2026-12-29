@@ -3,12 +3,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { WorktreeInfo } from "./types.ts";
 
-function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+export function runGit(cwd: string, args: string[], env: Record<string, string> = {}): { ok: boolean; stdout: string; stderr: string } {
 	const res = spawnSync("git", args, {
 		cwd,
 		encoding: "utf8",
 		timeout: 30_000,
-		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
 	});
 	return {
 		ok: res.status === 0,

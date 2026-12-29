@@ -4,15 +4,22 @@ import * as path from "node:path";
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { discoverAgents, loadWatchdogConfig, normalizeThinking, parseModelSpec, resolveAgent } from "./agents.ts";
+import { ChangeTracker } from "./changes.ts";
 import { defaultChildSessionFactory, type ChildSessionFactory } from "./child-session.ts";
 import { cancelledTasksNote, formatCompactResult, formatResults } from "./format.ts";
 import { applyProgress, bumpProgress, makeRunProgress } from "./progress.ts";
+import { parseVerdict, recheckTask, repairPrompt, reviewTask } from "./review.ts";
 import { appendLogBounded } from "./run-log.ts";
 import { isActive, isUnwinding } from "./run-state.ts";
 import type { AgentDef, RunRecord, RunSessionHandle, SingleTaskInput } from "./types.ts";
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "./worktree.ts";
 
 const DEFAULT_CONCURRENCY = 4;
+const CONSULTANT = "consultant";
+const MAX_CONSULTS = 2;
+const CONSULT_TIMEOUT_MS = 5 * 60_000;
+const REVIEWER = "reviewer";
+const REVIEW_TIMEOUT_MS = 15 * 60_000;
 
 export interface RunnerCallbacks {
 	onWake?: (message: string, details: Record<string, unknown>) => void;
@@ -68,6 +75,8 @@ export class SubagentManager {
 	/** Set between suspend() and attach(): wakes are held and queued tasks wait. */
 	private suspended?: Deferred & { wakes: Parameters<NonNullable<RunnerCallbacks["onWake"]>>[] };
 	private readonly agentDir?: string;
+	private readonly consultTimeoutMs: number;
+	private readonly reviewTimeoutMs: number;
 	private watchdogHooks?: WatchdogHooks;
 	/** Per run: resolved when a sync caller must stop waiting for it although it has not finished. */
 	private detachSignals = new Map<string, Deferred>();
@@ -77,10 +86,12 @@ export class SubagentManager {
 	/** Unfinished parallel groups; `cancelled` keeps queued tasks from launching after a group stop / stopAll. */
 	private groups = new Map<string, { cancelled: boolean; queued: number }>();
 
-	constructor(options?: { factory?: ChildSessionFactory; callbacks?: RunnerCallbacks; agentDir?: string }) {
+	constructor(options?: { factory?: ChildSessionFactory; callbacks?: RunnerCallbacks; agentDir?: string; consultTimeoutMs?: number; reviewTimeoutMs?: number }) {
 		this.factory = options?.factory ?? defaultChildSessionFactory;
 		this.callbacks = options?.callbacks ?? {};
 		this.agentDir = options?.agentDir;
+		this.consultTimeoutMs = options?.consultTimeoutMs ?? CONSULT_TIMEOUT_MS;
+		this.reviewTimeoutMs = options?.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS;
 	}
 
 	/** Read per stop, so it applies even when the watchdog is disabled. The loader clamps it. */
@@ -238,6 +249,124 @@ export class SubagentManager {
 		};
 	}
 
+	/** Run an agent on behalf of `run` and return its answer; throws with the reason if there is none. The parent is not woken. */
+	private async runHelper(
+		run: RunRecord,
+		helper: { agent: string; task: string; model?: string; label: string; timeoutMs: number },
+		baseCwd: string,
+		signal?: AbortSignal,
+	): Promise<RunRecord> {
+		await this.suspended?.promise; // the parent context is missing during a reload
+		if (run.status !== "running") throw new Error("run stopped");
+		const timeout = AbortSignal.timeout(helper.timeoutMs);
+		const done = await this.launchSingle(
+			{ agent: helper.agent, task: helper.task, model: helper.model, label: helper.label, cwd: run.cwd, async: false, suppressWake: true, review: false, helperFor: run.id },
+			baseCwd,
+			signal ? AbortSignal.any([signal, timeout]) : timeout,
+		);
+		appendLogBounded(run.logFile, `\n[${helper.agent} ${done.id}: ${done.status}]\n`);
+		if (done.status === "completed" && done.output) return done;
+		throw new Error(timeout.aborted && done.status === "stopped" ? "timed out" : done.error ?? `${done.status} without an answer`);
+	}
+
+	/**
+	 * Review the child's change, let it repair once, recheck, and stop there whatever the outcome.
+	 * Sets run.reviewResult; returns the first report when a repair replaced it as the child's final text.
+	 */
+	private async reviewAndRepair(
+		run: RunRecord,
+		task: string,
+		changes: ChangeTracker | undefined,
+		child: { prompt: (text: string) => Promise<void>; text: () => string; ok: () => boolean },
+		baseCwd: string,
+	): Promise<string | undefined> {
+		const diffFile = run.logFile.replace(/\.log$/, ".diff");
+		const review = async (buildTask: (changed: string | undefined) => string) => {
+			const changed = changes?.write(diffFile);
+			run.reviewing = true;
+			run.currentTool = "review";
+			this.notifyChange();
+			try {
+				const done = await this.runHelper(run, { agent: REVIEWER, task: buildTask(changed), label: `review of ${run.id}`, timeoutMs: this.reviewTimeoutMs }, baseCwd);
+				const verdict = parseVerdict(done.output);
+				if (!verdict) throw new Error(`no verdict; see run ${done.id}`);
+				return { id: done.id, verdict, text: done.output, note: changed === undefined ? "no diff available; " : "" };
+			} finally {
+				run.reviewing = false;
+				run.currentTool = undefined;
+				bumpProgress(run);
+			}
+		};
+		const reason = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+		const report = child.text();
+		if (changes?.write(diffFile) === "") {
+			run.reviewResult = "NOT REVIEWED (no file changes)";
+			return undefined;
+		}
+		let first: Awaited<ReturnType<typeof review>>;
+		try {
+			first = await review((changed) => reviewTask({ task, report, changes: changed, diffFile }));
+		} catch (err) {
+			run.reviewResult = `NOT REVIEWED (${reason(err)})`;
+			return undefined;
+		}
+		if (first.verdict === "PASS") {
+			run.reviewResult = `PASSED (${first.note}details: run ${first.id})`;
+			return undefined;
+		}
+		if (!child.ok()) return undefined;
+
+		run.reviewResult = `UNRESOLVED (repair did not finish)\n${first.text}`;
+		appendLogBounded(run.logFile, "\n[repair round]\n");
+		await child.prompt(repairPrompt(first.text));
+		if (!child.ok()) return report;
+		try {
+			const second = await review((changed) => recheckTask({ task, findings: first.text, answer: child.text(), changes: changed, diffFile }));
+			run.reviewResult = second.verdict === "PASS"
+				? `PASSED after one repair round (${second.note}details: runs ${first.id}, ${second.id})`
+				: `UNRESOLVED after one repair round\n${second.text}`;
+		} catch (err) {
+			run.reviewResult = `REPAIRED, NOT RECHECKED (${reason(err)}). Findings before the repair:\n${first.text}`;
+		}
+		return report;
+	}
+
+	/**
+	 * One question to the `consultant` agent, one answer. Offered only when that agent has a model of its own:
+	 * without one the consultation would run on the parent's model, which may be an expensive one.
+	 */
+	private buildConsultTool(run: RunRecord, agent: AgentDef, gen: number, baseCwd: string): ToolDefinition | undefined {
+		if (run.helperFor || !agent.tools?.includes("consult")) return undefined;
+		const model = resolveAgent(CONSULTANT, this.listAgents(baseCwd))?.model;
+		if (!model) return undefined;
+		const reply = (text: string, details: Record<string, unknown>) => ({ content: [{ type: "text" as const, text }], details });
+		const noAdvice = (reason: string) =>
+			reply(`No advice (${reason}). Decide from the evidence you have, or call contact_supervisor if you are blocked.`, { advice: false });
+		return {
+			name: "consult",
+			label: "Consult",
+			description: `Ask a second model one technical question, at most ${MAX_CONSULTS} times per run. It reads the working dir but not your conversation: give goal, evidence, file paths, and what you tried. Its advice is unverified; test it and decide yourself. For scope, requirements, or authorization use contact_supervisor.`,
+			parameters: Type.Object({
+				question: Type.String({ minLength: 1, description: "Self-contained technical question." }),
+			}),
+			execute: async (_toolCallId, rawParams, signal) => {
+				if ((run.generation ?? 0) !== gen) return reply("Stale session generation; ignored.", { stale: true });
+				// Counted before the first await, so parallel calls cannot pass the limit.
+				if ((run.consults ?? 0) >= MAX_CONSULTS) return noAdvice(`limit of ${MAX_CONSULTS} consultations per run reached`);
+				run.consults = (run.consults ?? 0) + 1;
+				const question = (rawParams as { question: string }).question.trim();
+				appendLogBounded(run.logFile, `\n[consult] ${question}\n`);
+				try {
+					const answer = await this.runHelper(run, { agent: CONSULTANT, task: question, model, label: `consult for ${run.id}`, timeoutMs: this.consultTimeoutMs }, baseCwd, signal);
+					return reply(`Unverified advice from ${model}:\n${answer.output}`, { advice: true, runId: answer.id });
+				} catch (err) {
+					return noAdvice(err instanceof Error ? err.message : String(err));
+				}
+			},
+		};
+	}
+
 	private assertDepthAllowed(): void {
 		const maxDepth = Number(process.env.PI_LEAN_SUBAGENTS_MAX_DEPTH ?? "1");
 		const curDepth = Number(process.env.PI_LEAN_SUBAGENT_DEPTH ?? "0");
@@ -287,7 +416,7 @@ export class SubagentManager {
 	}
 
 	async launchSingle(
-		input: SingleTaskInput & { async: boolean; groupId?: string; suppressWake?: boolean; parentBlocked?: boolean },
+		input: SingleTaskInput & { async: boolean; groupId?: string; suppressWake?: boolean; parentBlocked?: boolean; helperFor?: string },
 		baseCwd: string,
 		signal?: AbortSignal,
 	): Promise<RunRecord> {
@@ -301,6 +430,8 @@ export class SubagentManager {
 			modelSpec: input.model ?? agent.model,
 			thinking: parseModelSpec(input.model).thinking ?? normalizeThinking(agent.thinking),
 			groupId: input.groupId,
+			helperFor: input.helperFor,
+			review: input.review ?? agent.review,
 			parentBlocked: input.parentBlocked ?? !input.async,
 			progress: makeRunProgress(),
 			generation: 0,
@@ -318,7 +449,7 @@ export class SubagentManager {
 		this.notifyChange();
 		this.watchdogHooks?.ensureStarted();
 
-		const execPromise = this.executeRun(run, agent, false, input.task, input.suppressWake ?? false);
+		const execPromise = this.executeRun(run, agent, false, input.task, input.suppressWake ?? false, baseCwd);
 		run.donePromise = execPromise;
 
 		if (!input.async) await this.waitSync(run, signal);
@@ -331,6 +462,7 @@ export class SubagentManager {
 		isAsync: boolean,
 		baseCwd: string,
 		signal?: AbortSignal,
+		review?: boolean,
 	): Promise<RunRecord> {
 		const run = this.resolveRun(idOrPrefix);
 		if (!run) throw new Error(`Unknown run ID "${idOrPrefix}".`);
@@ -350,6 +482,9 @@ export class SubagentManager {
 
 		run.generation = (run.generation ?? 0) + 1;
 		run.zombie = false;
+		if (review !== undefined) run.review = review;
+		run.reviewResult = undefined;
+		run.helperFor = undefined; // resumed by the coordinator, it is an ordinary run
 		run.stalledReport = undefined;
 		run.parentBlocked = !isAsync;
 		if (!run.progress) run.progress = makeRunProgress();
@@ -370,7 +505,7 @@ export class SubagentManager {
 		this.detachSignals.delete(run.id);
 		this.zombieSignals.delete(run.id);
 		this.watchdogHooks?.ensureStarted();
-		const execPromise = this.executeRun(run, agent, true, message, false);
+		const execPromise = this.executeRun(run, agent, true, message, false, baseCwd);
 		run.donePromise = execPromise;
 
 		if (!isAsync) await this.waitSync(run, signal);
@@ -383,12 +518,14 @@ export class SubagentManager {
 		isResume: boolean,
 		promptText: string,
 		suppressWake: boolean,
+		baseCwd: string,
 	): Promise<RunRecord> {
 		// Each resume bumps the generation. If an older executeRun finishes late, it must not touch the record.
 		const gen = run.generation ?? 0;
 		const isCurrent = () => (run.generation ?? 0) === gen;
 		const isStopped = () => run.status === "stopped";
 		let handle: RunSessionHandle | undefined;
+		let changes: ChangeTracker | undefined;
 		try {
 			const created = await this.factory({
 				run,
@@ -398,6 +535,7 @@ export class SubagentManager {
 				resume: isResume,
 				parentCtx: this.callbacks.getParentCtx?.(),
 				contactSupervisorTool: this.buildContactSupervisorTool(run, gen),
+				consultTool: this.buildConsultTool(run, agent, gen, baseCwd),
 				onTextDelta: (delta) => { if (isCurrent()) appendLogBounded(run.logFile, delta); },
 				onProgress: (ev) => {
 					if (!isCurrent()) return;
@@ -415,11 +553,20 @@ export class SubagentManager {
 			// Stopped (or superseded) while the session was being created: never start the prompt.
 			if (!isCurrent() || isStopped()) return run;
 
+			if (run.review) changes = ChangeTracker.start(run.cwd);
 			await handle.prompt(promptText);
+
+			const ok = () => isCurrent() && !isStopped() && !created.getFailure?.();
+			const prompt = handle.prompt.bind(handle);
+			const task = isResume ? `${run.task}\n\nFollow-up:\n${promptText}` : promptText;
+			const reviewedReport = run.review && ok()
+				? await this.reviewAndRepair(run, task, changes, { prompt, text: () => created.getFinalText().trim(), ok }, baseCwd)
+				: undefined;
 
 			if (isCurrent() && !isStopped()) {
 				const failure = created.getFailure?.();
 				run.output = (failure ? failure.partialText : created.getFinalText()).trim();
+				if (reviewedReport) run.output = `${reviewedReport}\n\nRepair after review:\n${run.output}`;
 				run.status = failure ? "failed" : "completed";
 				if (failure) {
 					run.error = failure.error;
@@ -438,6 +585,7 @@ export class SubagentManager {
 			} catch {
 				// ignore dispose errors
 			}
+			changes?.dispose();
 			if (isCurrent()) {
 				run.endedAt = Date.now();
 				run.session = undefined;
@@ -529,6 +677,7 @@ export class SubagentManager {
 		if (!run.session || run.status !== "running") {
 			return `Run ${run.id} is ${run.status}; cannot steer (running only).\n${formatCompactResult(run)}`;
 		}
+		if (run.reviewing) return `Run ${run.id} is idle while its change is reviewed; steer it later, or stop it.`;
 		await run.session.steer(message);
 		appendLogBounded(run.logFile, `\n[steer] ${message}\n`);
 		return `Steered ${run.id} (${run.agent}).`;
@@ -580,7 +729,10 @@ export class SubagentManager {
 		let timedOut = false;
 		try {
 			// No session yet: it is still being created. executeRun skips the prompt once creation returns, so wait for that.
-			const abortPromise = (async () => { await (run.session ? run.session.abort() : run.donePromise); })();
+			const helpers = [...this.runs.values()].filter((r) => r.helperFor === run.id && isActive(r));
+			const abortPromise = (async () => {
+				await Promise.all([run.session ? run.session.abort() : run.donePromise, ...helpers.map((r) => this.stopRun(r.id))]);
+			})();
 			abortPromise.catch(() => {});
 			let timer: NodeJS.Timeout | undefined;
 			const timeoutPromise = new Promise<"timeout">((resolve) => {

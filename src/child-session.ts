@@ -9,7 +9,9 @@ import { getAgentDir, parseModelSpec } from "./agents.ts";
 import { extractAssistantText, mapSessionEventToProgress } from "./progress.ts";
 import type { AgentDef, ProgressEvent, RunRecord, RunSessionHandle, ThinkingLevel } from "./types.ts";
 
-export const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
+export const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor", "consult"]);
+/** Provided per run by the runner, never by pi. */
+const CHILD_TOOLS = new Set(["contact_supervisor", "consult"]);
 
 const PARALLEL_TOOLS_PROMPT =
 	"You can call multiple tools in a single response, and they run concurrently. Use parallel calls wherever applicable: whenever calls don't depend on each other's results, send them together.";
@@ -27,6 +29,8 @@ export interface ChildSessionFactoryInput {
 	resume: boolean;
 	parentCtx?: ExtensionContext;
 	contactSupervisorTool: ToolDefinition;
+	/** Only for agents that list `consult`, and only when a consultant model is configured. */
+	consultTool?: ToolDefinition;
 	onTextDelta: (text: string) => void;
 	onProgress: (ev: ProgressEvent) => void;
 }
@@ -41,6 +45,13 @@ export type ChildSessionFactory = (input: ChildSessionFactoryInput) => Promise<{
 function needsExtensionTools(tools: readonly string[] | undefined): boolean {
 	if (!tools || tools.length === 0) return false;
 	return tools.some((t) => !BUILTIN_TOOLS.has(t));
+}
+
+/** The run-specific tools of a child and its full tool list (undefined = pi's defaults). A helper (consultation or automatic review) gets no run-specific tools. */
+export function childTools(input: Pick<ChildSessionFactoryInput, "run" | "agent" | "contactSupervisorTool" | "consultTool">): { custom: ToolDefinition[]; names: string[] | undefined } {
+	const custom = input.run.helperFor ? [] : [input.contactSupervisorTool, ...(input.consultTool ? [input.consultTool] : [])];
+	const names = input.agent.tools && [...input.agent.tools.filter((t) => !CHILD_TOOLS.has(t)), ...custom.map((t) => t.name)];
+	return { custom, names };
 }
 
 interface ParentProvider { id: string; native: unknown; config: unknown }
@@ -75,7 +86,7 @@ export function assistantFailure(message: unknown): string | undefined {
 }
 
 export async function defaultChildSessionFactory(input: ChildSessionFactoryInput): ReturnType<ChildSessionFactory> {
-	const { run, agent, cwd, sessionFile, parentCtx, contactSupervisorTool, onTextDelta, onProgress } = input;
+	const { run, agent, cwd, sessionFile, parentCtx, onTextDelta, onProgress } = input;
 	const agentDir = getAgentDir();
 	// Read everything from the parent before the first await: its ctx is unusable once pi reloads.
 	const providers = parentProviders(parentCtx);
@@ -110,19 +121,16 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 	}
 
 	const sessionManager = SessionManager.open(sessionFile);
-	const toolList = agent.tools ? [...agent.tools] : undefined;
-	if (toolList && !toolList.includes("contact_supervisor")) {
-		toolList.push("contact_supervisor");
-	}
+	const tools = childTools(input);
 
 	const { session } = await createAgentSessionFromServices({
 		services,
 		sessionManager,
 		model: resolvedModel,
 		thinkingLevel,
-		tools: toolList,
+		tools: tools.names,
 		excludeTools: ["subagent", "subagent_manage"],
-		customTools: [contactSupervisorTool],
+		customTools: tools.custom,
 	});
 
 	let lastAssistantText = "";

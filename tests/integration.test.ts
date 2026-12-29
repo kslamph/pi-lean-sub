@@ -1,5 +1,6 @@
 // Real pi child sessions (defaultChildSessionFactory) against a scripted local model.
 import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -8,7 +9,7 @@ import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { SubagentManager } from "../src/runner.ts";
 
-type Step = { say: string } | { bash: string } | { ask: string } | { status: number };
+type Step = { say: string } | { bash: string } | { ask: string } | { consult: string } | { status: number };
 interface ChatMessage { role: string; content: unknown }
 
 const SCRIPTS: Record<string, Step[]> = {
@@ -16,6 +17,11 @@ const SCRIPTS: Record<string, Step[]> = {
 	bash: [{ bash: "echo from-bash" }, { say: "bash-done" }],
 	hang: [{ bash: "sleep 60" }, { say: "never" }],
 	ask: [{ ask: "A or B?" }, { say: "ask-done" }],
+	consult: [{ consult: "SCRIPT:quick" }, { say: "consult-done" }],
+	edit: [{ bash: "echo draft > made.txt" }, { say: "edit-done" }],
+	review: [{ say: "P1 wrong content\nVERDICT: FIX" }],
+	repair: [{ bash: "echo final > made.txt" }, { say: "repair-done" }],
+	recheck: [{ bash: "cat made.txt" }, { say: "fixed\nVERDICT: PASS" }],
 	fail: [{ status: 400 }],
 	flaky: [{ say: "flaky-done" }],
 	failLate: [{ bash: "echo step-one" }, { status: 400 }],
@@ -24,8 +30,17 @@ const SCRIPTS: Record<string, Step[]> = {
 const contentText = (c: unknown): string =>
 	typeof c === "string" ? c : Array.isArray(c) ? c.map((x: { text?: string }) => x.text ?? "").join("") : "";
 
+/** Which script a user message starts, if any. */
+function scriptOf(text: string): string | undefined {
+	if (text.startsWith("SCRIPT:")) return text.slice("SCRIPT:".length);
+	if (text.startsWith("Review a change")) return "review";
+	if (text.startsWith("An independent reviewer")) return "repair";
+	if (text.startsWith("Recheck a change")) return "recheck";
+	return undefined;
+}
+
 describe("real child sessions with a scripted model", () => {
-	const requests: { script: string; messages: ChatMessage[] }[] = [];
+	const requests: { script: string; messages: ChatMessage[]; tools: string[] }[] = [];
 	const wakes: string[] = [];
 	let flakyFailures = 0;
 	let root: string;
@@ -41,7 +56,8 @@ describe("real child sessions with a scripted model", () => {
 		}
 		const call = "bash" in step ? { name: "bash", args: { command: step.bash } }
 			: "ask" in step ? { name: "contact_supervisor", args: { reason: "need_decision", message: step.ask } }
-				: undefined;
+				: "consult" in step ? { name: "consult", args: { question: step.consult } }
+					: undefined;
 		const delta = call
 			? { role: "assistant", tool_calls: [{ index: 0, id: `call_${requests.length}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } }] }
 			: { role: "assistant", content: (step as { say: string }).say };
@@ -60,10 +76,10 @@ describe("real child sessions with a scripted model", () => {
 			let body = "";
 			req.on("data", (d) => { body += d; });
 			req.on("end", () => {
-				const { messages } = JSON.parse(body) as { messages: ChatMessage[] };
-				const start = messages.findLastIndex((m) => m.role === "user" && contentText(m.content).startsWith("SCRIPT:"));
-				const script = contentText(messages[start]!.content).slice("SCRIPT:".length);
-				requests.push({ script, messages });
+				const { messages, tools = [] } = JSON.parse(body) as { messages: ChatMessage[]; tools?: { function: { name: string } }[] };
+				const start = messages.findLastIndex((m) => m.role === "user" && scriptOf(contentText(m.content)) !== undefined);
+				const script = scriptOf(contentText(messages[start]!.content))!;
+				requests.push({ script, messages, tools: tools.map((t) => t.function.name).sort() });
 				if (script === "flaky" && flakyFailures++ < 1) return respond(res, { status: 503 });
 				const done = messages.slice(start).filter((m) => m.role === "assistant").length;
 				respond(res, SCRIPTS[script]![done]!);
@@ -74,7 +90,7 @@ describe("real child sessions with a scripted model", () => {
 		root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lean-sub-int-"));
 		const agentDir = path.join(root, "agent");
 		fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true });
-		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ retry: { baseDelayMs: 10 }, subagents: { watchdog: { stopTimeoutMs: 3000 } } }));
+		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ retry: { baseDelayMs: 10 }, subagents: { watchdog: { stopTimeoutMs: 3000 }, agentOverrides: { consultant: { model: "mock/child" }, reviewer: { model: "mock/child" } } } }));
 		fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({
 			providers: {
 				mock: {
@@ -85,7 +101,7 @@ describe("real child sessions with a scripted model", () => {
 				},
 			},
 		}));
-		fs.writeFileSync(path.join(agentDir, "agents", "scripted.md"), "---\nname: scripted\ndescription: test\nmodel: mock/child\ntools: read, bash\n---\nTest agent.\n");
+		fs.writeFileSync(path.join(agentDir, "agents", "scripted.md"), "---\nname: scripted\ndescription: test\nmodel: mock/child\ntools: read, bash, consult\n---\nTest agent.\n");
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		process.env.PI_OFFLINE = "1";
 		mgr = new SubagentManager({ agentDir, callbacks: { onWake: (m) => { wakes.push(m); } } });
@@ -148,6 +164,29 @@ describe("real child sessions with a scripted model", () => {
 		await run.donePromise;
 		assert.equal(run.output, "ask-done");
 		assert.match(contentText(requests.at(-1)!.messages.at(-1)!.content), /pick B/);
+	});
+
+	it("consult runs a tool-restricted consultant and hands its answer back", async () => {
+		const run = await launch("consult");
+		assert.equal(run.output, "consult-done");
+		const [ask, consultant, final] = requests.slice(-3);
+		assert.deepEqual(ask!.tools, ["bash", "consult", "contact_supervisor", "read"]);
+		assert.deepEqual(consultant!.tools, ["find", "grep", "ls", "read"]);
+		assert.match(contentText(final!.messages.at(-1)!.content), /Unverified advice from mock\/child:\nquick-done/);
+	});
+
+	it("review: the child repairs once in the same conversation and the change is rechecked", async () => {
+		const repo = path.join(root, "repo");
+		fs.mkdirSync(repo);
+		execFileSync("git", ["init", "-q"], { cwd: repo });
+		const run = await mgr.launchSingle({ agent: "scripted", task: "SCRIPT:edit", async: false, review: true }, repo);
+		assert.equal(run.status, "completed");
+		assert.match(run.reviewResult!, /^PASSED after one repair round/);
+		assert.equal(run.output, "edit-done\n\nRepair after review:\nrepair-done");
+		assert.equal(fs.readFileSync(path.join(repo, "made.txt"), "utf8"), "final\n");
+		const repair = requests.find((r) => r.script === "repair")!;
+		assert.ok(repair.messages.some((m) => contentText(m.content) === "SCRIPT:edit"));
+		assert.deepEqual(requests.find((r) => r.script === "review")!.tools, ["bash", "find", "grep", "ls", "read"]);
 	});
 
 	it("stop aborts a running tool without leaving a zombie", async () => {

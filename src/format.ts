@@ -4,6 +4,7 @@ import type { RunRecord } from "./types.ts";
 const INLINE_OUTPUT_MAX = 16_000;
 /** Per-run output floor when several runs share the INLINE_OUTPUT_MAX budget. */
 const MULTI_OUTPUT_MIN = 2_000;
+const REVIEW_MAX = 6_000;
 
 export function formatDurationMs(ms: number): string {
 	const secs = Math.max(0, Math.floor(ms / 1000));
@@ -86,6 +87,7 @@ export function formatCompactResult(run: RunRecord, maxOutput = INLINE_OUTPUT_MA
 		lines.push(`Reply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })`);
 	}
 	if (run.error) lines.push(`Error: ${run.error}`);
+	if (run.reviewResult) lines.push(`Review: ${truncateInline(run.reviewResult, run.logFile, run.id, REVIEW_MAX)}`);
 	if (run.zombie) {
 		lines.push(isUnwinding(run)
 			? "zombie: abort requested but tool did not acknowledge; run marked stopped"
@@ -121,6 +123,7 @@ export function formatRunLine(r: RunRecord): string {
 		if (tail) extra += ` · tail:${tail.slice(-120).replace(/\s+/g, " ")}`;
 	}
 	if (r.status === "failed" && r.error) extra += ` — ERROR: ${r.error.replace(/\s+/g, " ").slice(0, 160)}`;
+	if (r.reviewResult) extra += ` · review: ${r.reviewResult.split("\n", 1)[0]}`;
 	if (r.zombie) extra += isUnwinding(r) ? " · zombie" : " · zombie (tool exited)";
 	return `- ${r.id} [${r.status}] ${r.agent} (${r.label}, ${dur.toFixed(1)}s)${extra}`;
 }

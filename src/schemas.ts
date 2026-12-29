@@ -7,6 +7,7 @@ const ParallelTaskSchema = Type.Object(
 		model: Type.Optional(Type.String()),
 		cwd: Type.Optional(Type.String()),
 		worktree: Type.Optional(Type.Boolean()),
+		review: Type.Optional(Type.Boolean()),
 		label: Type.Optional(Type.String()),
 	},
 	{ additionalProperties: false },
@@ -20,6 +21,7 @@ export const SubagentParams = Type.Object({
 	model: Type.Optional(Type.String({ description: "provider/id[:thinking]." })),
 	cwd: Type.Optional(Type.String({ description: "Working dir." })),
 	worktree: Type.Optional(Type.Boolean({ description: "Git worktree isolation." })),
+	review: Type.Optional(Type.Boolean({ description: "Reviewer checks edits; one fix round." })),
 	async: Type.Optional(Type.Boolean({ description: "Background (default true)." })),
 	label: Type.Optional(Type.String({ description: "Short label." })),
 });

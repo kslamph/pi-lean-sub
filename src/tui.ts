@@ -5,7 +5,7 @@ import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } f
 import { discoverAgents, getAgentDir, loadWatchdogConfig, parseModelSpec, saveAgentOverride, saveWatchdogConfig } from "./agents.ts";
 import { readLogTail } from "./run-log.ts";
 import { isActive } from "./run-state.ts";
-import type { RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
+import type { AgentDef, RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
 
 const DETAIL_TAIL_BYTES = 48 * 1024;
 const LIST_ROWS = 12;
@@ -528,7 +528,12 @@ function trySave(ctx: ExtensionContext, save: () => void): boolean {
 	}
 }
 
-/** Interactive TUI to configure per-agent model, thinking level, and enabled state in settings.json. */
+/** Automatic review only makes sense for agents that can edit files. */
+function canEdit(agent: AgentDef): boolean {
+	return !agent.tools || agent.tools.some((t) => t === "edit" || t === "write");
+}
+
+/** Interactive TUI to configure per-agent model, thinking level, automatic review, and enabled state in settings.json. */
 export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAgentDir()): Promise<void> {
 	if (!ctx.hasUI) {
 		ctx.ui.notify("Model configuration TUI requires interactive UI.", "warning");
@@ -541,7 +546,8 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 			const state = a.disabled ? "[disabled]" : "[enabled] ";
 			const model = a.model ?? "(inherit parent)";
 			const thinking = a.thinking ?? "default";
-			return `${state} ${a.name}  —  ${model}  (thinking: ${thinking})`;
+			const review = canEdit(a) ? `, review: ${a.review ? "on" : "off"}` : "";
+			return `${state} ${a.name}  —  ${model}  (thinking: ${thinking}${review})`;
 		});
 		const picked = await ctx.ui.select("Configure Subagent Models (Esc to finish)", [...agentLabels, "Done"]);
 		if (!picked || picked === "Done") return;
@@ -553,6 +559,7 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 		const action = await ctx.ui.select(`Configure "${agent.name}"`, [
 			`Set model (current: ${agent.model ?? "inherit"})`,
 			`Set thinking (current: ${agent.thinking ?? "default"})`,
+			...(canEdit(agent) ? [`Turn automatic review ${agent.review ? "off" : "on"} (reviewer checks edits, one repair round)`] : []),
 			agent.disabled ? "Enable agent" : "Disable agent",
 			"Reset overrides to default",
 			"Back",
@@ -589,6 +596,10 @@ export async function openModelConfigTui(ctx: ExtensionContext, agentDir = getAg
 			if (!choice) continue;
 			if (!trySave(ctx, () => saveAgentOverride(agent.name, { thinking: choice === "(default)" ? undefined : choice }, agentDir))) continue;
 			ctx.ui.notify(`Updated ${agent.name} thinking → ${choice}`, "info");
+		} else if (action.startsWith("Turn automatic review")) {
+			const review = !agent.review;
+			if (!trySave(ctx, () => saveAgentOverride(agent.name, { review }, agentDir))) continue;
+			ctx.ui.notify(`Automatic review for ${agent.name}: ${review ? "on" : "off"}`, "info");
 		} else if (action === "Enable agent" || action === "Disable agent") {
 			const disabled = action === "Disable agent";
 			if (!trySave(ctx, () => saveAgentOverride(agent.name, { disabled }, agentDir))) continue;
