@@ -16,9 +16,18 @@ const CHILD_TOOLS = new Set(["contact_supervisor", "consult"]);
 const PARALLEL_TOOLS_PROMPT =
 	"You can call multiple tools in a single response, and they run concurrently. Use parallel calls wherever applicable: whenever calls don't depend on each other's results, send them together.";
 
-/** Agent prompt plus the harness capability note. Empty stays undefined so pi's default prompt applies. */
+const CHILD_SCOPE_PROMPT =
+	"Change only what the task asks; report other problems instead of fixing them.\n" +
+	"Unless the task explicitly orders it, never run git commit, merge, tag, push, reset, stash, clean, checkout or restore on the project, publish a release, or delete or discard anything you did not create. If you think one is needed, say so in your answer.";
+
+/** Agent prompt as pi's custom prompt. Empty stays undefined so pi's default prompt applies (the notes below are appended, not substituted). */
 export function childSystemPrompt(agentPrompt: string): string | undefined {
-	return agentPrompt ? `${agentPrompt}\n${PARALLEL_TOOLS_PROMPT}` : undefined;
+	return agentPrompt || undefined;
+}
+
+/** Harness notes appended to every child's system prompt, preserving any append prompt pi already discovered. */
+export function childAppendSystemPrompt(base: string[] = []): string[] {
+	return [...base, PARALLEL_TOOLS_PROMPT, CHILD_SCOPE_PROMPT];
 }
 
 export interface ChildSessionFactoryInput {
@@ -103,6 +112,7 @@ export async function defaultChildSessionFactory(input: ChildSessionFactoryInput
 			noThemes: true,
 			noContextFiles: !agent.inheritProjectContext,
 			systemPrompt: childSystemPrompt(agent.systemPrompt),
+			appendSystemPromptOverride: childAppendSystemPrompt,
 		},
 	});
 

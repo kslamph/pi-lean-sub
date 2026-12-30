@@ -20,6 +20,8 @@ import { isActive } from "./run-state.ts";
 const STATUS_KEY = "pi-lean-sub";
 const WIDGET_KEY = "pi-lean-sub-tree";
 const WAKE_CUSTOM_TYPE = "pi-lean-sub-wake";
+const ASYNC_WAKE_NOTE =
+	"Do not poll, and do not redo the child's task. With no other independent work, end your turn now.";
 
 export function registerLeanSubagents(
 	pi: ExtensionAPI,
@@ -170,7 +172,7 @@ export function registerLeanSubagents(
 					const run = await manager.resumeRun(params.resume, params.task, isAsync, baseCwd, signal, params.review);
 					const earlyNote = isAsync ? "" : syncEarlyReturnNote(run);
 					const text = isAsync
-						? `Resumed ${run.id} (${run.agent}) in background. You will be woken on completion.`
+						? `Resumed ${run.id} (${run.agent}) in background. You will be woken with the result. ${ASYNC_WAKE_NOTE}`
 						: formatCompactResult(run) + (earlyNote ? `\n${earlyNote}` : "");
 					return { content: [{ type: "text", text }], details: { runId: run.id, status: run.status } };
 				}
@@ -186,9 +188,9 @@ export function registerLeanSubagents(
 						}
 						const collide = [...sharedCwd.values()].some((n) => n > 1);
 						const lines = [
-							`Started ${params.tasks.length} parallel subagents (group ${groupId}; status/stop accept it). You will be woken when all finish.`,
+							`Started ${params.tasks.length} parallel subagents (group ${groupId}; status/stop accept it). You will be woken when all finish. ${ASYNC_WAKE_NOTE}`,
 							...(collide
-								? ["WARNING: 2+ tasks share a cwd without worktree:true; parallel writers will collide. If they write files, stop and re-dispatch with worktree:true."]
+								? [`WARNING: 2+ tasks share a directory without worktree:true. If 2+ of them edit files: stop this group (subagent_manage stop ${groupId}), then relaunch with worktree:true.`]
 								: []),
 							...runs.map(formatRunLine),
 						];
@@ -225,7 +227,7 @@ export function registerLeanSubagents(
 				if (isAsync) {
 					const wtNote = run.worktree ? ` (worktree: ${run.worktree.branch})` : "";
 					return {
-						content: [{ type: "text", text: `Started ${run.id} (${run.agent})${wtNote} in background. You will be woken on completion.` }],
+						content: [{ type: "text", text: `Started ${run.id} (${run.agent})${wtNote} in background. You will be woken with the result. ${ASYNC_WAKE_NOTE}` }],
 						details: { runId: run.id, agent: run.agent, status: run.status },
 					};
 				}

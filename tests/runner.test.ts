@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { registerLeanSubagents } from "../src/index.ts";
-import { assistantFailure, childSystemPrompt, type ChildSessionFactory } from "../src/child-session.ts";
+import { assistantFailure, childAppendSystemPrompt, childSystemPrompt, type ChildSessionFactory } from "../src/child-session.ts";
 import { formatCompactResult, formatResults, syncEarlyReturnNote, syncParallelEarlyReturnNote } from "../src/format.ts";
 import { applyProgress } from "../src/progress.ts";
 import { SubagentManager } from "../src/runner.ts";
@@ -512,9 +512,12 @@ describe("model failures and resume bookkeeping", () => {
 		assert.equal(assistantFailure({ role: "user" }), undefined);
 	});
 
-	it("childSystemPrompt adds the parallel-tools note and keeps an empty prompt unset", () => {
-		assert.match(childSystemPrompt("You are custom.")!, /^You are custom\.\n.*run concurrently/);
+	it("childSystemPrompt keeps an empty prompt unset; append adds the harness notes", () => {
+		assert.equal(childSystemPrompt("You are custom."), "You are custom.");
 		assert.equal(childSystemPrompt(""), undefined);
+		const appended = childAppendSystemPrompt(["pi appends this"]).join("\n");
+		assert.match(appended, /^pi appends this\n.*run concurrently/);
+		assert.match(appended, /Change only what the task asks; report other problems instead of fixing them\./);
 	});
 
 	it("waiting for the first token counts as the llm phase", () => {

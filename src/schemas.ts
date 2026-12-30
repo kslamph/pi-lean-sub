@@ -14,20 +14,25 @@ const ParallelTaskSchema = Type.Object(
 );
 
 export const SubagentParams = Type.Object({
-	agent: Type.Optional(Type.String({ description: "Agent name; required unless tasks or resume is given. An unknown name returns the available list." })),
+	agent: Type.Optional(Type.String({ description: "Required unless tasks or resume. Builtins: worker (edits), reviewer, oracle (second opinion), researcher (web); others: subagent_manage list." })),
 	task: Type.Optional(Type.String({ description: "Task or resume message." })),
 	tasks: Type.Optional(Type.Array(ParallelTaskSchema, { minItems: 1, description: "Parallel tasks." })),
 	resume: Type.Optional(Type.String({ description: "Run ID to resume." })),
-	model: Type.Optional(Type.String({ description: "provider/id[:thinking]." })),
+	model: Type.Optional(Type.String({ description: "provider/id[:thinking]. Omit unless the user names a model." })),
 	cwd: Type.Optional(Type.String({ description: "Working dir." })),
 	worktree: Type.Optional(Type.Boolean({ description: "Git worktree isolation." })),
 	review: Type.Optional(Type.Boolean({ description: "Reviewer checks edits; one fix round." })),
-	async: Type.Optional(Type.Boolean({ description: "Background (default true)." })),
+	async: Type.Optional(Type.Boolean({ description: "Default true. false only if this turn cannot continue without the result." })),
 	label: Type.Optional(Type.String({ description: "Short label." })),
 });
 
-export const SUBAGENT_DESCRIPTION =
-	"Run a subagent (single, parallel via tasks, or resume). Async runs wake you on completion. Parallel writers need worktree:true.";
+export const SUBAGENT_DESCRIPTION = [
+	"Run a subagent (single, parallel via tasks, or resume). Async runs wake you on completion.",
+	"The child does not see this conversation: task must state the goal, files in scope, constraints and a pass/fail check.",
+	"If 2+ children edit one repo, set worktree:true on each: separate file lists are not enough, since review and tests see the whole tree. A worktree starts from HEAD: commit what the child needs first and name files by repo-relative path.",
+	"While a child is editing a directory, do not edit or commit there.",
+	"Children do not commit, merge or push; do that yourself.",
+].join("\n");
 export const SUBAGENT_SNIPPET = "Delegate work to child agents (single, parallel, or resume).";
 
 export const SubagentManageParams = Type.Object({

@@ -58,7 +58,7 @@ function makeFakeFactory(
 }
 
 describe("prompt footprint budget", () => {
-	it("keeps total tool declaration footprint well under 1,800 chars", () => {
+	it("keeps total tool declaration footprint under 2,400 chars", () => {
 		const subagentChars =
 			SUBAGENT_DESCRIPTION.length + SUBAGENT_SNIPPET.length + JSON.stringify(SubagentParams).length;
 		const manageChars =
@@ -66,7 +66,7 @@ describe("prompt footprint budget", () => {
 		const total = subagentChars + manageChars;
 
 		console.log(`Prompt footprint: subagent=${subagentChars}, subagent_manage=${manageChars}, total=${total} chars (~${Math.round(total / 4)} tokens)`);
-		assert.ok(total < 1800, `Expected total prompt footprint < 1800 chars, got ${total}`);
+		assert.ok(total < 2400, `Expected total prompt footprint < 2400 chars, got ${total}`);
 	});
 });
 

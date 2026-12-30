@@ -6,6 +6,9 @@ const INLINE_OUTPUT_MAX = 16_000;
 const MULTI_OUTPUT_MIN = 2_000;
 const REVIEW_MAX = 6_000;
 
+export const WORKTREE_CLEANUP_NOTE =
+	'Before cleanup, commit these changes and merge the branch: cleanup discards uncommitted changes, and "delete-branch" drops unmerged commits.';
+
 export function formatDurationMs(ms: number): string {
 	const secs = Math.max(0, Math.floor(ms / 1000));
 	if (secs < 60) return `${secs}s`;
@@ -95,6 +98,15 @@ function truncateInline(text: string, logFile: string, runId: string, max = INLI
 	return `${head}\n\n[truncated ${text.length - max} chars; use ${more}subagent_manage({ action: "logs", id: "${runId}" }) or read ${logFile}]`;
 }
 
+function worktreeHasChanges(run: RunRecord): boolean {
+	return Boolean(
+		run.worktree &&
+		!run.worktree.cleaned &&
+		run.worktreeSummary &&
+		!run.worktreeSummary.endsWith("\nno changes"),
+	);
+}
+
 /** Several runs' results sharing one INLINE_OUTPUT_MAX output budget (floor MULTI_OUTPUT_MIN each). */
 export function formatResults(runs: readonly RunRecord[]): string {
 	const perRun = runs.length > 1 ? Math.max(MULTI_OUTPUT_MIN, Math.floor(INLINE_OUTPUT_MAX / runs.length)) : INLINE_OUTPUT_MAX;
@@ -138,6 +150,7 @@ export function formatCompactResult(run: RunRecord, maxOutput = INLINE_OUTPUT_MA
 	}
 	if (run.output) lines.push(truncateInline(run.output, run.logFile, run.id, maxOutput));
 	if (run.worktreeSummary) lines.push(`Worktree:\n${run.worktreeSummary}`);
+	if (worktreeHasChanges(run)) lines.push(WORKTREE_CLEANUP_NOTE);
 	return lines.join("\n");
 }
 

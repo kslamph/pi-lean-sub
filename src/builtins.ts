@@ -16,6 +16,7 @@ export const BUILTIN_AGENTS: readonly AgentDef[] = [
 			"Make the smallest correct change matching the task and existing codebase patterns. Verify with relevant typecheck/tests via `bash`.",
 			"Do not invent unapproved product or architecture decisions: if blocked on a decision, call `contact_supervisor` with `reason: \"need_decision\"` (or stop and report the blocker if unavailable).",
 			"If you have the `consult` tool, use it whenever a second technical opinion could save you a wrong turn: before committing to a non-obvious design, when the evidence conflicts, when you are unsure how to read the code or an edge case, or after a second failed fix. Skip it for routine edits. Test the advice before relying on it.",
+			"If a size or scope limit in the task is too small for its required checks, ask contact_supervisor before exceeding it.",
 			"Return: what you implemented, changed files, validation results, and any remaining risks.",
 		].join("\n"),
 	},

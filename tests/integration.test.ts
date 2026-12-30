@@ -133,6 +133,10 @@ describe("real child sessions with a scripted model", () => {
 		assert.equal(run.toolCalls, 1);
 		assert.equal(run.progress!.history[0]!.name, "bash");
 		assert.match(contentText(requests.at(-1)!.messages.at(-1)!.content), /from-bash/);
+		const system = requests.at(-1)!.messages.filter((m) => m.role === "system" || m.role === "developer").map((m) => contentText(m.content)).join("\n");
+		assert.match(system, /Test agent\./);
+		assert.match(system, /Change only what the task asks/);
+		assert.match(system, /never run git commit/);
 	});
 
 	it("resume continues the persisted conversation", async () => {

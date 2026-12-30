@@ -1,8 +1,8 @@
 # pi-lean-sub
 
-Lean, zero-runtime-dependency subagent orchestration for [Pi](https://pi.dev). Drop-in replacement for `pi-subagents` keeping the features that actually get used while cutting parent prompt footprint by ~69–83%.
+Lean, zero-runtime-dependency subagent orchestration for [Pi](https://pi.dev). Drop-in replacement for `pi-subagents` keeping the features that actually get used while cutting parent prompt footprint by ~59–77%.
 
-- **2 tools** (`subagent`, `subagent_manage`), **1,796 chars (~449 tokens)** total prompt footprint.
+- **2 tools** (`subagent`, `subagent_manage`), **2,366 chars (~592 tokens)** total prompt footprint.
 - **0 chars** injected in `before_agent_start`, **0 bundled skills/prompts**, **0 runtime dependencies**.
 - **In-process child sessions** via Pi's `createAgentSession` — inherits parent registered providers (e.g. `cpa`), instant startup (`noExtensions: true` for builtin-only agents), native `steer`, and persisted JSONL sessions for `resume`.
 - **Child-only `contact_supervisor`**: registered only inside child sessions (0 chars in parent); blocking `need_decision` wakes the parent and accepts answers via `subagent_manage({ action: "reply", id, message })`.
@@ -42,6 +42,14 @@ Or add `"npm:pi-lean-sub"` to `packages` in `~/.pi/agent/settings.json` (remove 
 | `stop` | Aborts one run (`id`) or all active runs. |
 | `logs` | Reads bounded tail of `.pi/subagents/<id>.log` (`maxBytes`, default 16 KiB, max 50 KiB). |
 | `cleanup` | Removes a finished run's git worktree (`message: "delete-branch"` also deletes the branch). |
+
+## Built-in orchestration rules
+
+No configuration needed; each rule appears where it applies.
+
+- **Tool declarations:** what a task must contain, worktrees for parallel writers, and that commits stay with the parent (`src/schemas.ts`).
+- **Tool results:** after an async launch, do not poll; a shared-directory warning; how to clean up a worktree without losing work.
+- **Every child:** stay in scope, and no git history changes, releases or deletions unless the task orders them (`src/child-session.ts`). The built-in `worker` also asks before exceeding a limit that its required checks cannot fit.
 
 ## Consult (optional)
 
@@ -158,7 +166,7 @@ Measured by `npm test` (description + JSON schema + `promptSnippet`):
 
 | Component | `pi-subagents` 0.90.0 | `pi-lean-sub` |
 |---|---:|---:|
-| Active tool declarations | 4 tools, 5,775 chars (compact) / 10,429 chars (full) | **2 tools, 1,796 chars** (`subagent` 1,234, `subagent_manage` 562) |
+| Active tool declarations | 4 tools, 5,775 chars (compact) / 10,429 chars (full) | **2 tools, 2,366 chars** (`subagent` 1,804, `subagent_manage` 562) |
 | Bundled skills in `<skills>` | 2 skills, 448 chars (+9,181 if read) | **0** |
 | `before_agent_start` injection | `advertised_subagents` + `active_subagents` | **0** |
 | Runtime dependencies | 5 (`acorn`, `jiti`, `undici`, `yaml`, `@js-temporal/polyfill`) | **0** |
