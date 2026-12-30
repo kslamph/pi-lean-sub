@@ -3,6 +3,7 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { discoverAgents, getAgentDir, loadWatchdogConfig, parseModelSpec, saveAgentOverride, saveWatchdogConfig } from "./agents.ts";
+import { formatReviewStage, reviewStageOf } from "./format.ts";
 import { readLogTail } from "./run-log.ts";
 import { isActive } from "./run-state.ts";
 import type { AgentDef, RunRecord, ThinkingLevel, WatchdogConfig } from "./types.ts";
@@ -66,7 +67,11 @@ function runActivityText(run: RunRecord): string {
 	if (run.status === "waiting_reply" && run.pendingQuestion) {
 		return `QUESTION: ${run.pendingQuestion.question.replace(/\s+/g, " ").slice(0, 70)}`;
 	}
+	const stage = reviewStageOf(run);
+	// During a review/recheck the child is only waiting; name the stage instead of its stale tool.
+	if (stage === "review" || stage === "recheck") return `⚙ ${formatReviewStage(run, stage)}`;
 	if (run.currentTool) return `⚙ ${run.currentTool}`;
+	if (stage === "repair") return `⚙ ${formatReviewStage(run, stage)}`;
 	if (run.lastActivity) return `last: ${run.lastActivity}`;
 	if (run.error) return `err: ${run.error.slice(0, 70)}`;
 	if (run.worktree && !run.worktree.cleaned) return `wt:${run.worktree.branch}`;

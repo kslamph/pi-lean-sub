@@ -1,5 +1,5 @@
 import { isActive, isUnwinding } from "./run-state.ts";
-import type { RunRecord } from "./types.ts";
+import type { ReviewStage, RunRecord } from "./types.ts";
 
 const INLINE_OUTPUT_MAX = 16_000;
 /** Per-run output floor when several runs share the INLINE_OUTPUT_MAX budget. */
@@ -16,12 +16,36 @@ export function formatDurationMs(ms: number): string {
 	return `${h}h${(m % 60).toString().padStart(2, "0")}m`;
 }
 
+const REVIEW_STAGE_LABELS: Record<ReviewStage, string> = {
+	review: "first review",
+	repair: "repair round after findings",
+	recheck: "recheck after repair",
+};
+
+/** The automatic-review stage of an active run; a bare `reviewing` flag counts as the first review. */
+export function reviewStageOf(run: RunRecord): ReviewStage | undefined {
+	if (!isActive(run)) return undefined;
+	if (run.reviewStage) return run.reviewStage;
+	return run.reviewing ? "review" : undefined;
+}
+
+/** Human label for a run's review stage, with the reviewer run id during a review/recheck when known. */
+export function formatReviewStage(run: RunRecord, stage: ReviewStage | undefined = reviewStageOf(run)): string | undefined {
+	if (!stage) return undefined;
+	const label = REVIEW_STAGE_LABELS[stage];
+	return stage !== "repair" && run.reviewRunId ? `${label} (reviewer run ${run.reviewRunId})` : label;
+}
+
 /** One-line progress summary for status surfaces. */
 export function formatProgressSummary(run: RunRecord, now = Date.now()): string {
+	const stage = reviewStageOf(run);
+	// While a reviewer runs, the child's phase/idle only measures waiting, so name the stage instead.
+	if (stage === "review" || stage === "recheck") return `stage=${formatReviewStage(run, stage)}`;
 	const p = run.progress;
-	if (!p) return run.currentTool ? `tool=${run.currentTool}` : "";
+	if (!p) return stage ? `stage=${formatReviewStage(run, stage)}` : run.currentTool ? `tool=${run.currentTool}` : "";
 	const idle = formatDurationMs(now - p.lastProgressAt);
 	const parts = [`phase=${p.phase}`, `idle=${idle}`];
+	if (stage === "repair") parts.unshift(`stage=${formatReviewStage(run, stage)}`);
 	if (p.inFlight.size > 0) {
 		const tools = [...p.inFlight.values()].map((t) => `${t.name}(${formatDurationMs(now - t.startedAt)})`);
 		parts.push(`in-flight=${tools.join(",")}`);
@@ -87,21 +111,30 @@ export function formatCompactResult(run: RunRecord, maxOutput = INLINE_OUTPUT_MA
 		lines.push(`Reply with: subagent_manage({ action: "reply", id: "${run.id}", message: "..." })`);
 	}
 	if (run.error) lines.push(`Error: ${run.error}`);
-	if (run.reviewResult) lines.push(`Review: ${truncateInline(run.reviewResult, run.logFile, run.id, REVIEW_MAX)}`);
+	// A still-running run has no verdict yet: reviewResult may already hold the provisional
+	// "repair did not finish" text, which only becomes the outcome once the run ends.
+	if (run.reviewResult && !isActive(run)) lines.push(`Review: ${truncateInline(run.reviewResult, run.logFile, run.id, REVIEW_MAX)}`);
 	if (run.zombie) {
 		lines.push(isUnwinding(run)
 			? "zombie: abort requested but tool did not acknowledge; run marked stopped"
 			: "zombie: hung tool has since exited; resume and cleanup are available");
 	}
 	if (run.stalledReport) lines.push(run.stalledReport);
-	if (run.status === "running" && run.progress) {
+	const stage = reviewStageOf(run);
+	if (stage === "review" || stage === "recheck") {
+		// The child is only waiting for the reviewer; its phase/idle would look like a hang.
+		lines.push(`stage: ${formatReviewStage(run, stage)}`);
+	} else if (run.status === "running" && run.progress) {
 		const now = Date.now();
 		const p = run.progress;
-		lines.push(`phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
+		const stagePrefix = stage === "repair" ? `stage=${formatReviewStage(run, stage)} ` : "";
+		lines.push(`${stagePrefix}phase=${p.phase} idle=${formatDurationMs(now - p.lastProgressAt)} elapsed=${formatDurationMs(now - run.startedAt)}`);
 		for (const t of p.inFlight.values()) {
 			lines.push(`in-flight: ${t.name} ${t.argsFull.slice(0, 200)} (elapsed ${formatDurationMs(now - t.startedAt)}, idle ${formatDurationMs(now - t.lastUpdateAt)})`);
 			if (t.outputTail) lines.push(`tail: ${t.outputTail.slice(-300).replace(/\s+/g, " ")}`);
 		}
+	} else if (stage === "repair") {
+		lines.push(`stage: ${formatReviewStage(run, stage)}`);
 	}
 	if (run.output) lines.push(truncateInline(run.output, run.logFile, run.id, maxOutput));
 	if (run.worktreeSummary) lines.push(`Worktree:\n${run.worktreeSummary}`);
@@ -117,13 +150,17 @@ export function formatRunLine(r: RunRecord): string {
 	if (r.status === "running") {
 		const summary = formatProgressSummary(r);
 		if (summary) extra += ` · ${summary}`;
-		const firstTool = r.progress ? [...r.progress.inFlight.values()][0] : undefined;
-		if (firstTool) extra += ` · ${firstTool.name} ${firstTool.argsFull.slice(0, 80)}`;
-		const tail = firstTool?.outputTail;
-		if (tail) extra += ` · tail:${tail.slice(-120).replace(/\s+/g, " ")}`;
+		const stage = reviewStageOf(r);
+		// During a review/recheck the child's tools are done; their tail would pose as activity.
+		if (stage !== "review" && stage !== "recheck") {
+			const firstTool = r.progress ? [...r.progress.inFlight.values()][0] : undefined;
+			if (firstTool) extra += ` · ${firstTool.name} ${firstTool.argsFull.slice(0, 80)}`;
+			const tail = firstTool?.outputTail;
+			if (tail) extra += ` · tail:${tail.slice(-120).replace(/\s+/g, " ")}`;
+		}
 	}
 	if (r.status === "failed" && r.error) extra += ` — ERROR: ${r.error.replace(/\s+/g, " ").slice(0, 160)}`;
-	if (r.reviewResult) extra += ` · review: ${r.reviewResult.split("\n", 1)[0]}`;
+	if (r.reviewResult && !isActive(r)) extra += ` · review: ${r.reviewResult.split("\n", 1)[0]}`;
 	if (r.zombie) extra += isUnwinding(r) ? " · zombie" : " · zombie (tool exited)";
 	return `- ${r.id} [${r.status}] ${r.agent} (${r.label}, ${dur.toFixed(1)}s)${extra}`;
 }

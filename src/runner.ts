@@ -249,18 +249,19 @@ export class SubagentManager {
 		};
 	}
 
-	/** Run an agent on behalf of `run` and return its answer; throws with the reason if there is none. The parent is not woken. */
+	/** Run an agent on behalf of `run` and return its answer; throws with the reason if there is none. The parent is not woken. `onHelperRun` fires as soon as the helper run exists. */
 	private async runHelper(
 		run: RunRecord,
 		helper: { agent: string; task: string; model?: string; label: string; timeoutMs: number },
 		baseCwd: string,
 		signal?: AbortSignal,
+		onHelperRun?: (helperRun: RunRecord) => void,
 	): Promise<RunRecord> {
 		await this.suspended?.promise; // the parent context is missing during a reload
 		if (run.status !== "running") throw new Error("run stopped");
 		const timeout = AbortSignal.timeout(helper.timeoutMs);
 		const done = await this.launchSingle(
-			{ agent: helper.agent, task: helper.task, model: helper.model, label: helper.label, cwd: run.cwd, async: false, suppressWake: true, review: false, helperFor: run.id },
+			{ agent: helper.agent, task: helper.task, model: helper.model, label: helper.label, cwd: run.cwd, async: false, suppressWake: true, review: false, helperFor: run.id, onCreated: onHelperRun },
 			baseCwd,
 			signal ? AbortSignal.any([signal, timeout]) : timeout,
 		);
@@ -281,18 +282,25 @@ export class SubagentManager {
 		baseCwd: string,
 	): Promise<string | undefined> {
 		const diffFile = run.logFile.replace(/\.log$/, ".diff");
-		const review = async (buildTask: (changed: string | undefined) => string) => {
+		const review = async (stage: "review" | "recheck", buildTask: (changed: string | undefined) => string) => {
 			const changed = changes?.write(diffFile);
 			run.reviewing = true;
+			run.reviewStage = stage;
+			run.reviewRunId = undefined;
 			run.currentTool = "review";
 			this.notifyChange();
 			try {
-				const done = await this.runHelper(run, { agent: REVIEWER, task: buildTask(changed), label: `review of ${run.id}`, timeoutMs: this.reviewTimeoutMs }, baseCwd);
+				const done = await this.runHelper(run, { agent: REVIEWER, task: buildTask(changed), label: `review of ${run.id}`, timeoutMs: this.reviewTimeoutMs }, baseCwd, undefined, (helperRun) => {
+					run.reviewRunId = helperRun.id;
+					this.notifyChange();
+				});
 				const verdict = parseVerdict(done.output);
 				if (!verdict) throw new Error(`no verdict; see run ${done.id}`);
 				return { id: done.id, verdict, text: done.output, note: changed === undefined ? "no diff available; " : "" };
 			} finally {
 				run.reviewing = false;
+				run.reviewStage = undefined;
+				run.reviewRunId = undefined;
 				run.currentTool = undefined;
 				bumpProgress(run);
 			}
@@ -306,7 +314,7 @@ export class SubagentManager {
 		}
 		let first: Awaited<ReturnType<typeof review>>;
 		try {
-			first = await review((changed) => reviewTask({ task, report, changes: changed, diffFile }));
+			first = await review("review", (changed) => reviewTask({ task, report, changes: changed, diffFile }));
 		} catch (err) {
 			run.reviewResult = `NOT REVIEWED (${reason(err)})`;
 			return undefined;
@@ -317,12 +325,24 @@ export class SubagentManager {
 		}
 		if (!child.ok()) return undefined;
 
+		// Preset now so a stop/failure during the repair or recheck still ends with these findings;
+		// format.ts hides reviewResult while the run is active, so this is never shown as a verdict yet.
 		run.reviewResult = `UNRESOLVED (repair did not finish)\n${first.text}`;
+		run.reviewStage = "repair";
+		this.notifyChange();
 		appendLogBounded(run.logFile, "\n[repair round]\n");
-		await child.prompt(repairPrompt(first.text));
-		if (!child.ok()) return report;
 		try {
-			const second = await review((changed) => recheckTask({ task, findings: first.text, answer: child.text(), changes: changed, diffFile }));
+			await child.prompt(repairPrompt(first.text));
+		} catch (err) {
+			run.reviewStage = undefined;
+			throw err;
+		}
+		if (!child.ok()) {
+			run.reviewStage = undefined;
+			return report;
+		}
+		try {
+			const second = await review("recheck", (changed) => recheckTask({ task, findings: first.text, answer: child.text(), changes: changed, diffFile }));
 			run.reviewResult = second.verdict === "PASS"
 				? `PASSED after one repair round (${second.note}details: runs ${first.id}, ${second.id})`
 				: `UNRESOLVED after one repair round\n${second.text}`;
@@ -416,7 +436,7 @@ export class SubagentManager {
 	}
 
 	async launchSingle(
-		input: SingleTaskInput & { async: boolean; groupId?: string; suppressWake?: boolean; parentBlocked?: boolean; helperFor?: string },
+		input: SingleTaskInput & { async: boolean; groupId?: string; suppressWake?: boolean; parentBlocked?: boolean; helperFor?: string; onCreated?: (run: RunRecord) => void },
 		baseCwd: string,
 		signal?: AbortSignal,
 	): Promise<RunRecord> {
@@ -445,6 +465,7 @@ export class SubagentManager {
 		}
 
 		this.runs.set(id, run);
+		input.onCreated?.(run);
 		appendLogBounded(run.logFile, `# subagent ${id} (${agent.name}) cwd=${run.cwd}\n# task: ${input.task}\n\n`);
 		this.notifyChange();
 		this.watchdogHooks?.ensureStarted();
@@ -484,6 +505,9 @@ export class SubagentManager {
 		run.zombie = false;
 		if (review !== undefined) run.review = review;
 		run.reviewResult = undefined;
+		run.reviewing = false;
+		run.reviewStage = undefined;
+		run.reviewRunId = undefined;
 		run.helperFor = undefined; // resumed by the coordinator, it is an ordinary run
 		run.stalledReport = undefined;
 		run.parentBlocked = !isAsync;
@@ -590,6 +614,9 @@ export class SubagentManager {
 				run.endedAt = Date.now();
 				run.session = undefined;
 				run.currentTool = undefined;
+				run.reviewing = false;
+				run.reviewStage = undefined;
+				run.reviewRunId = undefined;
 				run.stalledReport = undefined;
 				if (run.pendingQuestion) {
 					run.pendingQuestion.reject(new Error(`Run ${run.id} ended (${run.status}).`));

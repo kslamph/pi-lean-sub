@@ -28,6 +28,9 @@ export interface AgentOverride {
 
 export type RunStatus = "running" | "waiting_reply" | "completed" | "failed" | "stopped";
 
+/** Automatic-review stage of an active run: first review, the repair round after findings, or the recheck. */
+export type ReviewStage = "review" | "repair" | "recheck";
+
 export interface WorktreeInfo {
 	repoRoot: string;
 	path: string;
@@ -169,8 +172,12 @@ export interface RunRecord {
 	consults?: number;
 	/** Have `reviewer` check the changes before the run counts as finished. */
 	review?: boolean;
-	/** The child is idle while its change is being reviewed. */
+	/** The child is idle while its change is being reviewed (first review or recheck). */
 	reviewing?: boolean;
+	/** Which automatic-review stage an active run is in; shown instead of the waiting child's idle time. */
+	reviewStage?: ReviewStage;
+	/** Id of the reviewer run of the current first review / recheck, once it has launched. */
+	reviewRunId?: string;
 	/** Outcome of the automatic review; the first line is a summary. */
 	reviewResult?: string;
 }

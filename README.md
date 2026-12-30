@@ -112,7 +112,7 @@ Detection and reports:
 - Verdicts are revalidated after the call: any progress in the meantime discards them. `hang`/`likely` produce a report; `legit` snoozes 5–60 min; an `unknown` verdict (including an unparseable reply) rechecks after `toolIdleMs / 2` and is reported as likely after 2. Reports finished within 15 s of each other in one sweep are combined into a single `<subagent-stalled>` wake; a report whose run has progressed or ended by then is dropped.
 - If the model can't be resolved (unknown id, no configured auth), the watchdog shows one notification and turns off until the `model`/`thinking` setting changes or pi reloads.
 - If two consecutive checks fail (error, abort, timeout, or a truncated empty reply), the watchdog shows one notification and pauses, retrying after 5 min and then with doubling delays up to 60 min. The first successful call resumes normal checks.
-- `subagent_manage status` and `list` show, for each running run, phase, idle time, in-flight tools with elapsed and a short output tail, plus one line with the watchdog state: `watchdog: active (<model>)`, `watchdog: paused (<model>: retry in <time>; <reason>)` or `watchdog: disabled (<reason>)`.
+- `subagent_manage status` and `list` show, for each running run, phase, idle time, in-flight tools with elapsed and a short output tail — except while its change is being reviewed or rechecked, where they name that review stage (with the reviewer run id) instead of the waiting child's idle time; a still-running run never shows a review verdict — plus one line with the watchdog state: `watchdog: active (<model>)`, `watchdog: paused (<model>: retry in <time>; <reason>)` or `watchdog: disabled (<reason>)`.
 
 Sync calls (`async: false`):
 
