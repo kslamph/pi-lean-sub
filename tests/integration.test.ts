@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { SubagentManager } from "../src/runner.ts";
 
-type Step = { say: string } | { bash: string } | { ask: string } | { consult: string } | { status: number };
+type Step = { say: string } | { bash: string } | { ask: string } | { status: number };
 interface ChatMessage { role: string; content: unknown }
 
 const SCRIPTS: Record<string, Step[]> = {
@@ -17,7 +17,6 @@ const SCRIPTS: Record<string, Step[]> = {
 	bash: [{ bash: "echo from-bash" }, { say: "bash-done" }],
 	hang: [{ bash: "sleep 60" }, { say: "never" }],
 	ask: [{ ask: "A or B?" }, { say: "ask-done" }],
-	consult: [{ consult: "SCRIPT:quick" }, { say: "consult-done" }],
 	edit: [{ bash: "echo draft > made.txt" }, { say: "edit-done" }],
 	review: [{ say: "P1 wrong content\nVERDICT: FIX" }],
 	repair: [{ bash: "echo final > made.txt" }, { say: "repair-done" }],
@@ -56,8 +55,7 @@ describe("real child sessions with a scripted model", () => {
 		}
 		const call = "bash" in step ? { name: "bash", args: { command: step.bash } }
 			: "ask" in step ? { name: "contact_supervisor", args: { reason: "need_decision", message: step.ask } }
-				: "consult" in step ? { name: "consult", args: { question: step.consult } }
-					: undefined;
+				: undefined;
 		const delta = call
 			? { role: "assistant", tool_calls: [{ index: 0, id: `call_${requests.length}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } }] }
 			: { role: "assistant", content: (step as { say: string }).say };
@@ -90,7 +88,7 @@ describe("real child sessions with a scripted model", () => {
 		root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lean-sub-int-"));
 		const agentDir = path.join(root, "agent");
 		fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true });
-		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ retry: { baseDelayMs: 10 }, subagents: { watchdog: { stopTimeoutMs: 3000 }, agentOverrides: { consultant: { model: "mock/child" }, reviewer: { model: "mock/child" } } } }));
+		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ retry: { baseDelayMs: 10 }, subagents: { watchdog: { stopTimeoutMs: 3000 }, agentOverrides: { reviewer: { model: "mock/child" } } } }));
 		fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({
 			providers: {
 				mock: {
@@ -101,7 +99,7 @@ describe("real child sessions with a scripted model", () => {
 				},
 			},
 		}));
-		fs.writeFileSync(path.join(agentDir, "agents", "scripted.md"), "---\nname: scripted\ndescription: test\nmodel: mock/child\ntools: read, bash, consult\n---\nTest agent.\n");
+		fs.writeFileSync(path.join(agentDir, "agents", "scripted.md"), "---\nname: scripted\ndescription: test\nmodel: mock/child\ntools: read, bash\n---\nTest agent.\n");
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		process.env.PI_OFFLINE = "1";
 		mgr = new SubagentManager({ agentDir, callbacks: { onWake: (m) => { wakes.push(m); } } });
@@ -168,15 +166,6 @@ describe("real child sessions with a scripted model", () => {
 		await run.donePromise;
 		assert.equal(run.output, "ask-done");
 		assert.match(contentText(requests.at(-1)!.messages.at(-1)!.content), /pick B/);
-	});
-
-	it("consult runs a tool-restricted consultant and hands its answer back", async () => {
-		const run = await launch("consult");
-		assert.equal(run.output, "consult-done");
-		const [ask, consultant, final] = requests.slice(-3);
-		assert.deepEqual(ask!.tools, ["bash", "consult", "contact_supervisor", "read"]);
-		assert.deepEqual(consultant!.tools, ["find", "grep", "ls", "read"]);
-		assert.match(contentText(final!.messages.at(-1)!.content), /Unverified advice from mock\/child:\nquick-done/);
 	});
 
 	it("review: the child repairs once in the same conversation and the change is rechecked", async () => {

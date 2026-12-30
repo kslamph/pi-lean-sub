@@ -6,7 +6,6 @@ Lean, zero-runtime-dependency subagent orchestration for [Pi](https://pi.dev). D
 - **0 chars** injected in `before_agent_start`, **0 bundled skills/prompts**, **0 runtime dependencies**.
 - **In-process child sessions** via Pi's `createAgentSession` — inherits parent registered providers (e.g. `cpa`), instant startup (`noExtensions: true` for builtin-only agents), native `steer`, and persisted JSONL sessions for `resume`.
 - **Child-only `contact_supervisor`**: registered only inside child sessions (0 chars in parent); blocking `need_decision` wakes the parent and accepts answers via `subagent_manage({ action: "reply", id, message })`.
-- **Child-only `consult`** (opt-in): lets a child ask one configured second model a technical question, at most twice per run (0 chars in parent). See [Consult](#consult-optional).
 - **Automatic review** (opt-in): `review: true` has `reviewer` check a child's change, with at most one repair round, before you get the result. See [Automatic review](#automatic-review-optional).
 - **Parallel fan-out & git worktrees**: `tasks: [...]` with bounded concurrency (default 4), `groupId`-aware `status`/`stop`, and lean `worktree: true` isolation with `cleanup`.
 - **Zero-token TUI**: live collapsible progress tree (`Alt+T`), interactive detail/log inspector (`Alt+S` / `/subagents` with tab autocomplete), and per-agent model configurator (`/subagents-models`) — all 0 prompt tokens.
@@ -50,22 +49,6 @@ No configuration needed; each rule appears where it applies.
 - **Tool declarations:** what a task must contain, worktrees for parallel writers, and that commits stay with the parent (`src/schemas.ts`).
 - **Tool results:** after an async launch, do not poll; a shared-directory warning; how to clean up a worktree without losing work.
 - **Every child:** stay in scope, and no git history changes, releases or deletions unless the task orders them (`src/child-session.ts`). The built-in `worker` also asks before exceeding a limit that its required checks cannot fit.
-
-## Consult (optional)
-
-Subagents cannot start subagents. `consult({ question })` gives them one bounded exception: a single question to the `consultant` agent and a single answer. It is off until `consultant` has a model of its own, so a child never falls back to the parent's (possibly expensive) model:
-
-```jsonc
-// ~/.pi/agent/settings.json, or pick it in /subagents-models
-"subagents": { "agentOverrides": { "consultant": { "model": "provider/other-model" } } }
-```
-
-- **Who gets it:** agents that list `consult` in `tools`. The built-in `worker` does, and its prompt encourages it for uncertain technical choices. The child cannot choose the model; one from another family than the worker's is most useful.
-- **Limits:** 2 calls per run, resumes included, 5 minutes each. The built-in consultant is read-only (`read`, `grep`, `find`, `ls`) and cannot call `consult` or `contact_supervisor`.
-- **Result:** advice marked as unverified; the child tests it and decides. A failure, timeout, or empty answer returns "No advice" and the child continues.
-- **Tracking:** a consultation is listed as its own run, with a log, and never wakes the parent. Stopping the child stops it. The watchdog skips both while the child waits.
-
-Scope, requirement, and authorization questions still belong in `contact_supervisor`.
 
 ## Automatic review (optional)
 
@@ -151,7 +134,7 @@ Subagents keep running across `/reload`. Running tasks, queued parallel tasks, p
 
 ## Built-in Agents
 
-`worker`, `reviewer`, `oracle`, `consultant`, `researcher` — concise prompts. `reviewer` backs each P0/P1 with a reproduction it ran, or marks it `UNREPRODUCED`. Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.
+`worker`, `reviewer`, `oracle`, `researcher` — concise prompts. `reviewer` backs each P0/P1 with a reproduction it ran, or marks it `UNREPRODUCED`. Override via `~/.pi/agent/agents/<name>.md`, `<cwd>/.pi/agents/<name>.md`, or `subagents.agentOverrides` in `~/.pi/agent/settings.json`.
 
 ## Commands & Shortcuts (0 prompt tokens)
 

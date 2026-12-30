@@ -166,10 +166,8 @@ export interface RunRecord {
 	zombie?: boolean;
 	watchdog?: WatchdogRunState;
 	stalledReport?: string;
-	/** Set on a consultation or automatic review: id of the run it serves. */
+	/** Set on an automatic review: id of the run it serves. */
 	helperFor?: string;
-	/** `consult` calls made by this run, resumes included. */
-	consults?: number;
 	/** Have `reviewer` check the changes before the run counts as finished. */
 	review?: boolean;
 	/** The child is idle while its change is being reviewed (first review or recheck). */

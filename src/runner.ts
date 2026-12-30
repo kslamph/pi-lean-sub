@@ -15,9 +15,6 @@ import type { AgentDef, RunRecord, RunSessionHandle, SingleTaskInput } from "./t
 import { cleanupWorktree, createWorktree, summarizeWorktree } from "./worktree.ts";
 
 const DEFAULT_CONCURRENCY = 4;
-const CONSULTANT = "consultant";
-const MAX_CONSULTS = 2;
-const CONSULT_TIMEOUT_MS = 5 * 60_000;
 const REVIEWER = "reviewer";
 const REVIEW_TIMEOUT_MS = 15 * 60_000;
 
@@ -75,7 +72,6 @@ export class SubagentManager {
 	/** Set between suspend() and attach(): wakes are held and queued tasks wait. */
 	private suspended?: Deferred & { wakes: Parameters<NonNullable<RunnerCallbacks["onWake"]>>[] };
 	private readonly agentDir?: string;
-	private readonly consultTimeoutMs: number;
 	private readonly reviewTimeoutMs: number;
 	private watchdogHooks?: WatchdogHooks;
 	/** Per run: resolved when a sync caller must stop waiting for it although it has not finished. */
@@ -86,11 +82,10 @@ export class SubagentManager {
 	/** Unfinished parallel groups; `cancelled` keeps queued tasks from launching after a group stop / stopAll. */
 	private groups = new Map<string, { cancelled: boolean; queued: number }>();
 
-	constructor(options?: { factory?: ChildSessionFactory; callbacks?: RunnerCallbacks; agentDir?: string; consultTimeoutMs?: number; reviewTimeoutMs?: number }) {
+	constructor(options?: { factory?: ChildSessionFactory; callbacks?: RunnerCallbacks; agentDir?: string; reviewTimeoutMs?: number }) {
 		this.factory = options?.factory ?? defaultChildSessionFactory;
 		this.callbacks = options?.callbacks ?? {};
 		this.agentDir = options?.agentDir;
-		this.consultTimeoutMs = options?.consultTimeoutMs ?? CONSULT_TIMEOUT_MS;
 		this.reviewTimeoutMs = options?.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS;
 	}
 
@@ -352,41 +347,6 @@ export class SubagentManager {
 		return report;
 	}
 
-	/**
-	 * One question to the `consultant` agent, one answer. Offered only when that agent has a model of its own:
-	 * without one the consultation would run on the parent's model, which may be an expensive one.
-	 */
-	private buildConsultTool(run: RunRecord, agent: AgentDef, gen: number, baseCwd: string): ToolDefinition | undefined {
-		if (run.helperFor || !agent.tools?.includes("consult")) return undefined;
-		const model = resolveAgent(CONSULTANT, this.listAgents(baseCwd))?.model;
-		if (!model) return undefined;
-		const reply = (text: string, details: Record<string, unknown>) => ({ content: [{ type: "text" as const, text }], details });
-		const noAdvice = (reason: string) =>
-			reply(`No advice (${reason}). Decide from the evidence you have, or call contact_supervisor if you are blocked.`, { advice: false });
-		return {
-			name: "consult",
-			label: "Consult",
-			description: `Ask a second model one technical question, at most ${MAX_CONSULTS} times per run. It reads the working dir but not your conversation: give goal, evidence, file paths, and what you tried. Its advice is unverified; test it and decide yourself. For scope, requirements, or authorization use contact_supervisor.`,
-			parameters: Type.Object({
-				question: Type.String({ minLength: 1, description: "Self-contained technical question." }),
-			}),
-			execute: async (_toolCallId, rawParams, signal) => {
-				if ((run.generation ?? 0) !== gen) return reply("Stale session generation; ignored.", { stale: true });
-				// Counted before the first await, so parallel calls cannot pass the limit.
-				if ((run.consults ?? 0) >= MAX_CONSULTS) return noAdvice(`limit of ${MAX_CONSULTS} consultations per run reached`);
-				run.consults = (run.consults ?? 0) + 1;
-				const question = (rawParams as { question: string }).question.trim();
-				appendLogBounded(run.logFile, `\n[consult] ${question}\n`);
-				try {
-					const answer = await this.runHelper(run, { agent: CONSULTANT, task: question, model, label: `consult for ${run.id}`, timeoutMs: this.consultTimeoutMs }, baseCwd, signal);
-					return reply(`Unverified advice from ${model}:\n${answer.output}`, { advice: true, runId: answer.id });
-				} catch (err) {
-					return noAdvice(err instanceof Error ? err.message : String(err));
-				}
-			},
-		};
-	}
-
 	private assertDepthAllowed(): void {
 		const maxDepth = Number(process.env.PI_LEAN_SUBAGENTS_MAX_DEPTH ?? "1");
 		const curDepth = Number(process.env.PI_LEAN_SUBAGENT_DEPTH ?? "0");
@@ -559,7 +519,6 @@ export class SubagentManager {
 				resume: isResume,
 				parentCtx: this.callbacks.getParentCtx?.(),
 				contactSupervisorTool: this.buildContactSupervisorTool(run, gen),
-				consultTool: this.buildConsultTool(run, agent, gen, baseCwd),
 				onTextDelta: (delta) => { if (isCurrent()) appendLogBounded(run.logFile, delta); },
 				onProgress: (ev) => {
 					if (!isCurrent()) return;

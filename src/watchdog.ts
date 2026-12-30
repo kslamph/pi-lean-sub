@@ -395,7 +395,7 @@ export class Watchdog {
 	private findQuietRuns(config: WatchdogConfig, now: number): CandidateSnap[] {
 		const quiet: CandidateSnap[] = [];
 		const runs = this.manager.listRuns();
-		// Consultations and automatic reviews have their own deadline, so neither they nor the runs waiting for them need a check.
+		// Automatic reviews have their own deadline, so neither they nor the runs waiting for them need a check.
 		const helping = new Set(runs.filter((r) => r.helperFor && isActive(r)).flatMap((r) => [r.id, r.helperFor]));
 		for (const run of runs) {
 			const p = run.progress;

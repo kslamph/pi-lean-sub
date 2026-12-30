@@ -9,9 +9,9 @@ import { getAgentDir, parseModelSpec } from "./agents.ts";
 import { extractAssistantText, mapSessionEventToProgress } from "./progress.ts";
 import type { AgentDef, ProgressEvent, RunRecord, RunSessionHandle, ThinkingLevel } from "./types.ts";
 
-export const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor", "consult"]);
+export const BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"]);
 /** Provided per run by the runner, never by pi. */
-const CHILD_TOOLS = new Set(["contact_supervisor", "consult"]);
+const CHILD_TOOLS = new Set(["contact_supervisor"]);
 
 const PARALLEL_TOOLS_PROMPT =
 	"You can call multiple tools in a single response, and they run concurrently. Use parallel calls wherever applicable: whenever calls don't depend on each other's results, send them together.";
@@ -38,8 +38,6 @@ export interface ChildSessionFactoryInput {
 	resume: boolean;
 	parentCtx?: ExtensionContext;
 	contactSupervisorTool: ToolDefinition;
-	/** Only for agents that list `consult`, and only when a consultant model is configured. */
-	consultTool?: ToolDefinition;
 	onTextDelta: (text: string) => void;
 	onProgress: (ev: ProgressEvent) => void;
 }
@@ -56,9 +54,9 @@ function needsExtensionTools(tools: readonly string[] | undefined): boolean {
 	return tools.some((t) => !BUILTIN_TOOLS.has(t));
 }
 
-/** The run-specific tools of a child and its full tool list (undefined = pi's defaults). A helper (consultation or automatic review) gets no run-specific tools. */
-export function childTools(input: Pick<ChildSessionFactoryInput, "run" | "agent" | "contactSupervisorTool" | "consultTool">): { custom: ToolDefinition[]; names: string[] | undefined } {
-	const custom = input.run.helperFor ? [] : [input.contactSupervisorTool, ...(input.consultTool ? [input.consultTool] : [])];
+/** The run-specific tools of a child and its full tool list (undefined = pi's defaults). A helper (automatic review) gets no run-specific tools. */
+export function childTools(input: Pick<ChildSessionFactoryInput, "run" | "agent" | "contactSupervisorTool">): { custom: ToolDefinition[]; names: string[] | undefined } {
+	const custom = input.run.helperFor ? [] : [input.contactSupervisorTool];
 	const names = input.agent.tools && [...input.agent.tools.filter((t) => !CHILD_TOOLS.has(t)), ...custom.map((t) => t.name)];
 	return { custom, names };
 }
